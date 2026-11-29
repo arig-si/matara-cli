@@ -1,0 +1,132 @@
+# Matara on this machine's Docker. Written by `matara docker up`; edit it only to try something, the next `up` writes it again.
+# Values in ${...} come from docker.env next to this file. Images of Matara's own are never pulled: they are built locally.
+name: ${PROJECT}
+
+networks:
+  default:
+    # A fixed name: matara-docker starts floor-services and runner containers on it.
+    name: ${PROJECT}
+
+services:
+  postgres:
+    image: postgres:18
+    environment:
+      POSTGRES_USER: matara
+      POSTGRES_DB: matara
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+    volumes:
+      - pgdata:/var/lib/postgresql
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "matara", "-d", "matara"]
+      interval: 2s
+      retries: 30
+
+  storage:
+    image: versity/versitygw:v1.11.0@sha256:8319a530d08d537426e2f855bae5280709795dc73a3f0c347973ef915d6343c5
+    entrypoint: ["/bin/sh", "-c", "mkdir -p /data/buckets /data/iam && exec versitygw --port :7070 --admin-port 127.0.0.1:7071 --region us-east-1 --health /_/health --iam-dir /data/iam --quiet posix --object-lock-mode flock /data/buckets"]
+    environment:
+      ROOT_ACCESS_KEY_ID: matara-root
+      ROOT_SECRET_ACCESS_KEY: ${STORAGE_SECRET}
+    volumes:
+      - storage:/data
+
+  # Neither the engine nor walgit retries a missing bucket, so the buckets (folders of the storage's data) exist first.
+  storage-init:
+    image: versity/versitygw:v1.11.0@sha256:8319a530d08d537426e2f855bae5280709795dc73a3f0c347973ef915d6343c5
+    entrypoint: ["/bin/sh", "-c", "mkdir -p /data/buckets/matara /data/buckets/walgit"]
+    volumes:
+      - storage:/data
+    restart: "no"
+
+  walgit:
+    image: ${IMAGE_WALGIT}
+    pull_policy: never
+    command: ["serve", "--config", "/etc/walgit/walgit.toml"]
+    environment:
+      RUST_LOG: info
+      WALGIT_TOKEN: ${WALGIT_TOKEN}
+      AWS_ACCESS_KEY_ID: matara-root
+      AWS_SECRET_ACCESS_KEY: ${STORAGE_SECRET}
+    volumes:
+      - ./config/walgit.toml:/etc/walgit/walgit.toml:ro
+      - walgit-cache:/var/lib/walgit
+    depends_on:
+      storage-init: {condition: service_completed_successfully}
+      storage: {condition: service_started}
+
+  # Its sign-in to a model provider is kept in the proxy-data volume, so it survives `down` and `up`.
+  # Published, on this machine only: the management API (for `matara docker status`, protected by a key). The ports
+  # a provider's sign-in sends the browser back to are not published: `matara docker login` opens them while it runs.
+  model-proxy:
+    image: eceasy/cli-proxy-api:v8.1.1@sha256:e2f9c436ff992ef5830227ccc9fb67d40246bb1420708fbcd18e1de675e88c98
+    command: ["/CLIProxyAPI/CLIProxyAPI", "-config", "/config/cliproxy.yaml", "-local-model"]
+    environment:
+      HOME: /data
+      TZ: UTC
+    volumes:
+      - ./config/cliproxy.yaml:/config/cliproxy.yaml:ro
+      - proxy-data:/data
+    ports:
+      - "127.0.0.1:${PROXY_PORT}:8317"
+
+  matara:
+    image: ${IMAGE_ENGINE}
+    pull_policy: never
+    environment:
+      MATARA_LISTEN: 0.0.0.0:8080
+      MATARA_BASE_URL: http://localhost:${MATARA_PORT}
+      MATARA_BOOTSTRAP_ADMIN_EMAIL: owner@example.com
+      MATARA_BOOTSTRAP_ADMIN_PASSWORD: ${BOOTSTRAP_PASSWORD}
+      MATARA_AUTH_PASSWORD_ENABLED: "true"
+      MATARA_LOG: info
+      MATARA_SECRET_KEY: ${MATARA_SECRET_KEY}
+      DATABASE_URL: postgres://matara:${POSTGRES_PASSWORD}@postgres:5432/matara
+      MATARA_STORAGE_ENDPOINT: http://storage:7070
+      MATARA_STORAGE_REGION: us-east-1
+      MATARA_STORAGE_BUCKET: matara
+      MATARA_STORAGE_ACCESS_KEY_ID: matara-root
+      MATARA_STORAGE_SECRET_ACCESS_KEY: ${STORAGE_SECRET}
+    # The only published port, and only on this machine.
+    ports: ["127.0.0.1:${MATARA_PORT}:8080"]
+    depends_on:
+      postgres: {condition: service_healthy}
+      storage-init: {condition: service_completed_successfully}
+      storage: {condition: service_started}
+
+  # Starts a floor-services container and runner containers for each Floor, through the Docker socket.
+  # Started by `matara docker up` after its token file exists (profile "supervisor").
+  # ASSUMED: the settings below follow matara-docker's config.rs; its README is not written yet. Change them here.
+  matara-docker:
+    profiles: ["supervisor"]
+    image: ${IMAGE_DOCKER}
+    pull_policy: never
+    environment:
+      MATARA_URL: http://matara:8080
+      MATARA_TOKEN_FILE: /run/matara/matara-token
+      MATARA_DOCKER_INSTANCE: ${INSTANCE}
+      MATARA_DOCKER_NETWORK: ${PROJECT}
+      MATARA_DOCKER_COMPOSE_PROJECT: ${PROJECT}
+      MATARA_DOCKER_RUNNER_IMAGE: ${IMAGE_RUNNER}
+      MATARA_DOCKER_FLOOR_SERVICES_IMAGE: ${IMAGE_FLOOR_SERVICES}
+      MATARA_DOCKER_STATE_DIR: /var/lib/matara-docker
+      WALGIT_URL: http://walgit:8080
+      WALGIT_TOKEN_FILE: /run/matara/walgit-token
+      MODEL_PROXY_URL: http://model-proxy:8317
+      MODEL_PROXY_KEY_FILE: /run/matara/proxy-key
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - ./secrets/matara-docker-token:/run/matara/matara-token:ro
+      - ./secrets/walgit-token:/run/matara/walgit-token:ro
+      - ./secrets/proxy-key:/run/matara/proxy-key:ro
+      - docker-state:/var/lib/matara-docker
+    depends_on:
+      matara: {condition: service_started}
+      walgit: {condition: service_started}
+      model-proxy: {condition: service_started}
+
+volumes:
+  pgdata:
+  storage:
+  walgit-cache:
+  proxy-data:
+  docker-state:
