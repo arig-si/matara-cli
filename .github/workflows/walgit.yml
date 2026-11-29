@@ -1,7 +1,7 @@
 name: walgit image
 
 # Builds the walgit image (git storage service, https://github.com/tobi/walgit, MIT) from one commit of its source
-# and pushes arig-si/walgit:<short-sha> and :latest. Run by hand when the pinned commit moves, and then change
+# and pushes ghcr.io/arig-si/walgit:<short-sha> and :latest. Run by hand when the pinned commit moves, and then change
 # the commit in scripts/build-local-images.sh and the default image tag in the CLI.
 
 on:
@@ -14,6 +14,7 @@ on:
 
 permissions:
   contents: read
+  packages: write
 
 jobs:
   image:
@@ -53,8 +54,9 @@ jobs:
       - uses: docker/setup-buildx-action@v3
       - uses: docker/login-action@v3
         with:
-          username: ${{ vars.DOCKERHUB_USERNAME }}
-          password: ${{ secrets.DOCKERHUB_TOKEN }}
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Build and push
         uses: docker/build-push-action@v6
@@ -66,8 +68,8 @@ jobs:
           platforms: linux/amd64,linux/arm64
           push: true
           tags: |
-            arig-si/walgit:${{ env.SHORT }}
-            arig-si/walgit:latest
+            ghcr.io/arig-si/walgit:${{ env.SHORT }}
+            ghcr.io/arig-si/walgit:latest
           labels: |
             org.opencontainers.image.source=https://github.com/tobi/walgit
             org.opencontainers.image.revision=${{ inputs.commit }}
