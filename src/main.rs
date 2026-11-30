@@ -96,6 +96,20 @@ fn main() -> ExitCode {
                 );
                 Ok(())
             }
+            WorkOrderCommand::AnswerApproval(a) => {
+                let approval = work_order::answer_approval(&client, &a.id, &a.action)
+                    .map_err(|e| e.to_string())?;
+                print_action_result(
+                    output,
+                    approval,
+                    format!(
+                        "Answered ApprovalRequest {} with {}.",
+                        term::printable(&a.id),
+                        term::printable(&a.action)
+                    ),
+                );
+                Ok(())
+            }
             WorkOrderCommand::Retry(a) => {
                 let body = match &a.reason {
                     Some(reason) => json!({"reason": reason}),

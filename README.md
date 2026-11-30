@@ -104,15 +104,18 @@ After creating the Work Order, the CLI monitors it on stderr every two seconds u
 matara wo resume <id>
 matara wo answer <question id> --text TEXT
 matara wo answer <question id> --file PATH
+matara wo answer-approval <approval request id> <action>
 matara wo show <id> [--watch]
 matara wo list [--floor FLOOR] [--all]
 ```
 
-`resume` shows the state, spend and open Questions returned by Matara, polling every two seconds. To answer a Question addressed to you, type its number, enter an answer, then enter a line containing only `.` to send it. Returned work includes the delivery message, attachments and review commands. A push back includes the Floor's reasons and the amend command. Ctrl-C detaches.
+`resume` shows the state, spend, open Questions and waiting ApprovalRequests returned by Matara, polling every two seconds. To answer a Question addressed to you, type its number, enter an answer, then enter a line containing only `.` to send it. To answer an ApprovalRequest, type its choice (such as `a1`), then enter one of the offered actions exactly as shown. Returned work includes the delivery message, attachments and review commands. A push back includes the Floor's reasons and the amend command. Ctrl-C detaches.
 
 `answer` sends the text or the contents of a UTF-8 file as written. It prints a one-line result and exits without opening the interactive view.
 
-`show` displays state, spend, the Floor's commitment, the item tree, **Needs you**, **Trouble** and **Recent**. The item tree shows Station, state, elapsed time and spend where available. Trouble reflects what Matara has reported, such as a hold, a runner crash, a wait for infrastructure or a runner that is no longer responding. Recent shows the eight latest selected History events in descending order. `--watch` refreshes every two seconds until the Work Order ends or needs the customer.
+`answer-approval` sends an action for the ApprovalRequest ID shown by `show` or `resume`. The wire names are `allow_once`, `reject` and `allow_for_work_item`. Matara determines which are offered for each request and reports the available actions if it refuses your choice.
+
+`show` displays state, spend, the Floor's commitment, the item tree, **Needs you**, **Trouble** and **Recent**. The item tree shows Station, state, elapsed time and spend where available. **Needs you** lists waiting ApprovalRequests with their ID, Station, tool, full JSON arguments and offered actions. Trouble reflects what Matara has reported, such as a hold, a runner crash, a wait for infrastructure or a runner that is no longer responding. Recent shows the eight latest selected History events in descending order. `--watch` refreshes every two seconds until the Work Order ends or needs the customer.
 
 `list` shows the latest 20 Work Orders, newest first, with state, spend, age, title and id. `--all` follows every page. Both `show` and `list` default to text. Use `-o json` for structured output, with one compact object per poll for `show --watch`.
 

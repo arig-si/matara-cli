@@ -193,6 +193,38 @@ pub fn answer_question(client: &Client, question_id: &str, answer: &str) -> Resu
     Ok(())
 }
 
+#[derive(Clone, Deserialize, PartialEq)]
+pub struct ApprovalRequest {
+    pub id: String,
+    pub station_name: String,
+    pub tool_name: String,
+    pub title: String,
+    pub arguments: Value,
+    pub reason: Option<String>,
+    pub offered_actions: Vec<String>,
+}
+
+pub fn waiting_approvals(client: &Client, order_id: &str) -> Result<Vec<ApprovalRequest>, Error> {
+    client
+        .list(&format!(
+            "/approval-requests?work_order_id={}",
+            encode(order_id)
+        ))?
+        .into_iter()
+        .map(|record| {
+            serde_json::from_value(record).map_err(|e| {
+                Error::Unreachable(format!("invalid ApprovalRequest from Matara: {e}"))
+            })
+        })
+        .collect()
+}
+
+pub fn answer_approval(client: &Client, id: &str, action: &str) -> Result<Value, Error> {
+    let path = format!("/approval-requests/{}/answer", encode(id));
+    let (_, mut response) = client.write(Method::PUT, &path, Some(&json!({ "action": action })))?;
+    Ok(response["data"].take())
+}
+
 pub fn item_action(
     client: &Client,
     item_id: &str,

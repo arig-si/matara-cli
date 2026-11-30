@@ -1,4 +1,4 @@
-//! Follow a Work Order on stderr, and answer Questions while attached with `wo resume`.
+//! Follow a Work Order on stderr, and answer Questions and ApprovalRequests while attached with `wo resume`.
 
 use std::{
     io::BufRead,
@@ -12,9 +12,15 @@ use serde_json::Value;
 use crate::{
     api::{Client, Error, encode},
     money,
-    show::{WATCH_EVERY, indent_block as indent, station_names},
+    show::{
+        WATCH_EVERY, approval_details, approval_heading, approval_wait_status,
+        indent_block as indent, station_names,
+    },
     term::printable,
-    work_order::{answer_question, open_questions, order, root_events},
+    work_order::{
+        ApprovalRequest, answer_approval, answer_question, open_questions, order, root_events,
+        waiting_approvals,
+    },
 };
 
 #[derive(PartialEq)]
@@ -46,17 +52,27 @@ struct View {
     budget_nano: i64,
     spent_nano: i64,
     questions: Vec<Question>,
+    approvals: Vec<ApprovalRequest>,
+    approval_waiting: bool,
     returned: Option<Returned>,
     pushed_back: Option<PushedBack>,
     hold: Option<String>,
 }
 
 impl View {
+    fn is_terminal(&self) -> bool {
+        matches!(self.state.as_str(), "accepted" | "cancelled")
+    }
+
     fn should_stop(&self, can_answer: bool) -> bool {
-        matches!(
-            self.state.as_str(),
-            "accepted" | "cancelled" | "in_review" | "pushed_back" | "paused"
-        ) || self.hold.is_some()
+        if self.is_terminal() {
+            return true;
+        }
+        if !self.approvals.is_empty() {
+            return !can_answer;
+        }
+        matches!(self.state.as_str(), "in_review" | "pushed_back" | "paused")
+            || self.hold.is_some()
             || (!can_answer && !self.questions.is_empty())
     }
 }
@@ -129,6 +145,8 @@ fn fetch(
                 wait: q["wait"].as_bool().unwrap_or_default(),
             })
             .collect(),
+        approvals: waiting_approvals(client, id)?,
+        approval_waiting: wo["approval_waiting"] == true,
         returned,
         pushed_back,
         hold: item["held_kind"]
@@ -140,7 +158,8 @@ fn fetch(
 /// The view as text; `can_answer` adds how to answer.
 fn render(v: &View, can_answer: bool) -> String {
     let mut s = format!("\n== Work Order: {} ==\n", v.title);
-    s.push_str(&format!("State     {}\n", v.state.replace('_', " ")));
+    let status = approval_wait_status(&v.state, v.state.replace('_', " "), v.approval_waiting);
+    s.push_str(&format!("State     {status}\n"));
     s.push_str(&format!(
         "Spent     {} of {}\n",
         money::dollars_and_cents(v.spent_nano),
@@ -209,6 +228,27 @@ fn render(v: &View, can_answer: bool) -> String {
             ));
         }
     }
+    if !v.approvals.is_empty() && !v.is_terminal() {
+        s.push_str("\nWaiting ApprovalRequests\n");
+        for (i, approval) in v.approvals.iter().enumerate() {
+            if can_answer {
+                s.push_str(&format!("[a{}] ", i + 1));
+            }
+            s.push_str(&format!(
+                "{}\n{}\n",
+                approval_heading(approval),
+                indent(&approval_details(approval), "    ")
+            ));
+        }
+        if can_answer {
+            s.push_str("Type an ApprovalRequest's choice (a1, a2, …) and Enter.\n");
+        } else {
+            s.push_str(&format!(
+                "To answer, run matara wo resume {}\n",
+                printable(&v.id)
+            ));
+        }
+    }
     if v.state == "paused" {
         s.push_str("The Work Order is paused because its budget ran out.\n");
     }
@@ -267,6 +307,7 @@ pub fn run(client: &Client, id: &str, mut can_answer: bool) -> Result<(), String
     let mut stations = None;
     let mut view = fetch(client, id, &mut stations).map_err(|e| e.to_string())?;
     let mut draft: Option<Draft> = None;
+    let mut selected_approval: Option<ApprovalRequest> = None;
     let mut last_fetch = Instant::now();
     let mut failures = 0;
     let mut redraw = false;
@@ -294,12 +335,30 @@ pub fn run(client: &Client, id: &str, mut can_answer: bool) -> Result<(), String
                 if let Some(draft) = draft.take() {
                     draft.preserve();
                 }
-                if !view.questions.is_empty() {
+                if !view.questions.is_empty() || !view.approvals.is_empty() {
                     eprint!("{}", render(&view, can_answer));
                 }
             }
             Ok(Input::Line(line)) => {
-                if answer_line(client, &view, &mut draft, &line) {
+                let choice = line.trim();
+                let refresh = if let Some(approval) = &selected_approval {
+                    if choice.is_empty() {
+                        selected_approval = None;
+                        false
+                    } else if submit_approval(client, approval, choice) {
+                        selected_approval = None;
+                        true
+                    } else {
+                        false
+                    }
+                } else if draft.is_none() && !view.approvals.is_empty() && choice.starts_with('a') {
+                    selected_approval = select_approval(&view, choice);
+                    false
+                } else {
+                    answer_line(client, &view, &mut draft, &line)
+                };
+                if refresh {
+                    redraw = true;
                     last_fetch = Instant::now()
                         .checked_sub(WATCH_EVERY)
                         .unwrap_or(last_fetch);
@@ -310,12 +369,14 @@ pub fn run(client: &Client, id: &str, mut can_answer: bool) -> Result<(), String
                 match fetch(client, id, &mut stations) {
                     Ok(next) => {
                         failures = 0;
-                        redraw |= view != next;
-                        if redraw && (draft.is_none() || next.should_stop(can_answer)) {
+                        // Choices refer to the last view actually displayed.
+                        if (redraw || view != next)
+                            && (draft.is_none() || next.should_stop(can_answer))
+                        {
                             eprint!("{}", render(&next, can_answer));
                             redraw = false;
+                            view = next;
                         }
-                        view = next;
                     }
                     Err(e) => {
                         failures += 1;
@@ -337,6 +398,47 @@ pub fn run(client: &Client, id: &str, mut can_answer: bool) -> Result<(), String
         draft.preserve();
     }
     Ok(())
+}
+
+fn select_approval(view: &View, choice: &str) -> Option<ApprovalRequest> {
+    let selected = choice
+        .strip_prefix('a')
+        .and_then(|n| n.parse::<usize>().ok())
+        .and_then(|n| n.checked_sub(1))
+        .and_then(|i| view.approvals.get(i));
+    if let Some(approval) = selected {
+        eprintln!(
+            "Answering {}. Enter one of: {} (empty line cancels)",
+            approval_heading(approval),
+            printable(&approval.offered_actions.join(", "))
+        );
+    } else {
+        eprintln!("Choose a displayed ApprovalRequest (a1, a2, …).");
+    }
+    selected.cloned()
+}
+
+fn submit_approval(client: &Client, approval: &ApprovalRequest, action: &str) -> bool {
+    if !approval
+        .offered_actions
+        .iter()
+        .any(|offered| offered == action)
+    {
+        eprintln!(
+            "Choose one of: {}",
+            printable(&approval.offered_actions.join(", "))
+        );
+        return false;
+    }
+    match answer_approval(client, &approval.id, action) {
+        Ok(_) => eprintln!(
+            "Answered ApprovalRequest {} with {}.",
+            printable(&approval.id),
+            printable(action)
+        ),
+        Err(e) => eprintln!("{e}"),
+    }
+    true
 }
 
 fn answer_line(client: &Client, view: &View, draft: &mut Option<Draft>, line: &str) -> bool {

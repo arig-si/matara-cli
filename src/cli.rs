@@ -165,11 +165,13 @@ pub enum WorkOrderCommand {
     /// List the Work Orders, newest first
     #[command(after_help = LIST_HELP)]
     List(ListArgs),
-    /// Follow a Work Order and answer its open Questions
+    /// Follow a Work Order and answer its Questions and ApprovalRequests
     #[command(after_help = RESUME_EXAMPLE)]
     Resume(ResumeArgs),
     /// Answer a Question and exit
     Answer(AnswerArgs),
+    /// Answer an ApprovalRequest with one of its offered actions and exit
+    AnswerApproval(AnswerApprovalArgs),
     /// Retry a held Work Item
     Retry(RetryArgs),
     /// Add budget to a Work Order or Work Item
@@ -193,7 +195,7 @@ pub enum WorkOrderCommand {
 const SHOW_HELP: &str = "\
 Reads Matara and tells, in plain words: the state and what to run next, the spend of the budget, the commitment
 the Floor made, each item of the plan with its Station, state, time and spend (and what its agent last reported
-while it works), what waits on you (open Questions, a delivery to review, a push back), trouble (held, crashed,
+while it works), what waits on you (open Questions, ApprovalRequests, a delivery to review, a push back), trouble (held, crashed,
 waiting for infrastructure, quiet agents) and the latest events. Text is the default; -o json gives the same as data.
 --watch draws it again every two seconds, until the Work Order ends or needs you.
 
@@ -336,8 +338,9 @@ pub struct AmendArgs {
 }
 
 const RESUME_EXAMPLE: &str = "\
-Shows the Work Order's State, its spend and the open Questions to its customer, kept current, until
-it ends or needs a review or amendment. Type a Question's number to answer it. Ctrl-C detaches and leaves the Work Order as it is.
+Shows the Work Order's state, spend, open Questions and waiting ApprovalRequests until it ends or needs a review
+or amendment. Type a Question's number to answer it, or an ApprovalRequest's choice (a1, a2, …), then one of
+its offered actions. Ctrl-C detaches and leaves the Work Order as it is.
 
 Example:
   matara wo resume 00000000-0000-7000-8000-000012345678";
@@ -363,6 +366,15 @@ pub struct AnswerArgs {
     /// Send the answer from a UTF-8 file as written
     #[arg(long, value_name = "FILE")]
     pub file: Option<PathBuf>,
+}
+
+#[derive(Debug, Args)]
+pub struct AnswerApprovalArgs {
+    #[arg(value_name = "APPROVAL_REQUEST_ID")]
+    pub id: String,
+
+    /// One of the offered wire actions displayed by show or resume
+    pub action: String,
 }
 
 #[derive(Debug, Args)]

@@ -1,9 +1,10 @@
 //! `matara wo show` and `matara wo list`: a Work Order at a glance, in plain words. Everything shown is read
-//! from Matara's API (the Work Order and its items, the Stations, the open Questions and the History); nothing is
-//! kept between reads, so `--watch` simply draws it again.
+//! from Matara's API, including open Questions, waiting ApprovalRequests and History. The watch view draws again
+//! at each poll.
 
 use std::{
     collections::HashMap,
+    fmt::Write as _,
     io::{IsTerminal, Write},
     thread::sleep,
     time::Duration,
@@ -19,7 +20,7 @@ use crate::{
     create::{self, Sourced},
     money,
     term::printable,
-    work_order::{open_questions, order, root_events},
+    work_order::{ApprovalRequest, open_questions, order, root_events, waiting_approvals},
 };
 
 /// How often `--watch` reads the Work Order again.
@@ -27,7 +28,7 @@ pub const WATCH_EVERY: Duration = Duration::from_secs(2);
 /// Reads that fail in a row before `--watch` gives up.
 const WATCH_FAILURES: usize = 10;
 /// History kinds that say something a person cares about; spend, sessions and cursors are left out.
-const RECENT_KINDS: [&str; 15] = [
+const RECENT_KINDS: &[&str] = &[
     "submitted",
     "created",
     "committed",
@@ -41,6 +42,9 @@ const RECENT_KINDS: [&str; 15] = [
     "cancelled",
     "question_asked",
     "question_answered",
+    "approval_request_raised",
+    "approval_request_answered",
+    "approval_request_closed",
     "retried",
     "budget_changed",
 ];
@@ -86,6 +90,7 @@ pub struct Snapshot {
     pub fixed: Fixed,
     pub questions: Vec<Value>,
     pub questions_for_caller: Vec<Value>,
+    pub approvals: Vec<ApprovalRequest>,
     /// The latest events that matter, newest first.
     pub events: Vec<Value>,
     pub pushed_back: Option<Value>,
@@ -102,6 +107,7 @@ pub fn fetch(client: &Client, id: &str, fixed: &mut Option<Fixed>) -> Result<Sna
         .clone();
     let questions = open_questions(client, id, false)?;
     let questions_for_caller = open_questions(client, id, true)?;
+    let approvals = waiting_approvals(client, id)?;
     let kinds = RECENT_KINDS.join(",");
     let response = client.get(&format!(
         "{path}/history?order=desc&limit={RECENT_SHOWN}&kind={kinds}"
@@ -118,6 +124,7 @@ pub fn fetch(client: &Client, id: &str, fixed: &mut Option<Fixed>) -> Result<Sna
         fixed,
         questions,
         questions_for_caller,
+        approvals,
         events,
         pushed_back,
     })
@@ -324,6 +331,7 @@ fn session_words(item: &Value, now: DateTime<Utc>) -> Option<String> {
             None => format!("agent is working, {for_} so far"),
         },
         "idle" => format!("agent is between turns {for_}"),
+        "waiting" if s["waiting_for"] == "approval" => return None,
         "waiting" => format!(
             "agent is waiting for {} {for_}",
             printable(&text(s, "waiting_for"))
@@ -422,6 +430,17 @@ fn sentence(
         .get(&text(e, "target_station_id"))
         .cloned()
         .unwrap_or_default();
+    let approval = |verb: &str, outcome: &str| {
+        let mut sentence = format!("{actor} {verb} {item}");
+        for detail in [first("tool_name").as_str(), outcome] {
+            if !detail.is_empty() {
+                sentence.push_str(" · ");
+                sentence.push_str(detail);
+            }
+        }
+        sentence.push('.');
+        sentence
+    };
     match text(e, "kind").as_str() {
         "submitted" => format!("{actor} submitted the Work Order."),
         "created" if !target.is_empty() => format!("{actor} handed {item} to {target}."),
@@ -437,10 +456,63 @@ fn sentence(
         "cancelled" => format!("{actor} cancelled {item}."),
         "question_asked" => format!("{actor} asked a question about {item}: {}", first("text")),
         "question_answered" => format!("{actor} answered a question: {}", first("answer")),
+        "approval_request_raised" => approval("requested approval for", ""),
+        "approval_request_answered" => {
+            let action = shown(d, "action");
+            let label = match action.as_str() {
+                "allow_once" => "Allow once",
+                "allow_for_work_item" => "Allow for this Work Item",
+                "reject" => "Reject",
+                _ => &action,
+            };
+            approval("answered an approval request for", label)
+        }
+        "approval_request_closed" => approval(
+            "closed an approval request for",
+            &shown(d, "close_reason").replace('_', " "),
+        ),
         "retried" => format!("{actor} retried {item}."),
         "budget_changed" => format!("{actor} changed the budget of {item}."),
         other => format!("{actor}: {}", printable(other)),
     }
+}
+
+pub(crate) fn approval_wait_status(state: &str, status: String, waiting: bool) -> String {
+    match (waiting, state) {
+        (false, _) | (_, "accepted" | "cancelled") => status,
+        (true, "in_handoff" | "in_work") => "waiting for an approval".to_owned(),
+        (true, _) => format!("{status} · waiting for an approval"),
+    }
+}
+
+pub fn approval_heading(approval: &ApprovalRequest) -> String {
+    format!(
+        "ApprovalRequest {} · {} · {}",
+        printable(&approval.id),
+        printable(&approval.station_name),
+        printable(&approval.tool_name),
+    )
+}
+
+pub fn approval_details(approval: &ApprovalRequest) -> String {
+    let mut details = printable(&approval.title);
+    if let Some(reason) = &approval.reason {
+        details.push_str(&format!("\nReason: {}", printable(reason)));
+    }
+    let mut arguments = String::new();
+    for c in format!("{:#}", approval.arguments).chars() {
+        if c.is_control() && c != '\n' {
+            let _ = write!(arguments, "\\u{:04x}", u32::from(c));
+        } else {
+            arguments.push(c);
+        }
+    }
+    details.push_str(&format!(
+        "\nArguments:\n{}\nOffered actions: {}",
+        indent_block(&arguments, "  "),
+        printable(&approval.offered_actions.join(", ")),
+    ));
+    details
 }
 
 /// What a snapshot means, at `now`.
@@ -477,6 +549,17 @@ pub fn analyze(s: &Snapshot, now: DateTime<Utc>) -> Report {
             what: format!("{station} asks{waits}"),
             text: Some(shown(q, "text")),
             command: Some(format!("matara wo resume {id}")),
+        });
+    }
+    for approval in &s.approvals {
+        needs.push(Need {
+            kind: "approval_request".to_owned(),
+            what: approval_heading(approval),
+            text: Some(approval_details(approval)),
+            command: Some(format!(
+                "matara wo answer-approval {} ACTION",
+                printable(&approval.id)
+            )),
         });
     }
     match state.as_str() {
@@ -529,7 +612,7 @@ pub fn analyze(s: &Snapshot, now: DateTime<Utc>) -> Report {
         let attempt = i["attempt"].as_i64().unwrap_or(1);
         let activity = if final_ {
             None
-        } else if matches!(st.as_str(), "in_handoff" | "in_work") {
+        } else if i["approval_waiting"] != true && matches!(st.as_str(), "in_handoff" | "in_work") {
             session_words(i, now)
         } else {
             None
@@ -540,7 +623,7 @@ pub fn analyze(s: &Snapshot, now: DateTime<Utc>) -> Report {
             station,
             title: shown(i, "title"),
             state: st.clone(),
-            status: plain.to_owned(),
+            status: approval_wait_status(&st, plain.to_owned(), i["approval_waiting"] == true),
             mark: if found.is_empty() || final_ {
                 mark.to_owned()
             } else {
@@ -592,20 +675,20 @@ pub fn analyze(s: &Snapshot, now: DateTime<Utc>) -> Report {
         .questions
         .iter()
         .any(|q| q["wait"].as_bool().unwrap_or(false));
+    let approval_waiting = wo["approval_waiting"] == true;
     let status = match state.as_str() {
-        _ if waiting_question && !matches!(state.as_str(), "accepted" | "cancelled") => {
-            "waiting for an answer".to_owned()
-        }
+        "accepted" => "accepted: done".to_owned(),
+        "cancelled" => "cancelled".to_owned(),
+        _ if waiting_question && !approval_waiting => "waiting for an answer".to_owned(),
         "in_handoff" => "the Floor is reading the request".to_owned(),
         "in_work" if !s.questions.is_empty() => "being worked on with an open Question".to_owned(),
         "in_work" => "being worked on".to_owned(),
         "in_review" => "returned for your review".to_owned(),
         "pushed_back" => "pushed back, needs your reply".to_owned(),
         "paused" => "paused: the budget ran out".to_owned(),
-        "accepted" => "accepted: done".to_owned(),
-        "cancelled" => "cancelled".to_owned(),
         other => printable(other),
     };
+    let status = approval_wait_status(&state, status, approval_waiting);
     let submitted = when(wo, "created_at");
     Report {
         id,

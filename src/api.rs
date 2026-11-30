@@ -10,7 +10,7 @@ use std::{
 use reqwest::{
     Method, StatusCode,
     blocking::{Client as Http, RequestBuilder, Response, multipart::Form},
-    header::LOCATION,
+    header::{ACCEPT, LOCATION},
     redirect::Policy,
 };
 use serde_json::Value;
@@ -349,7 +349,7 @@ impl Client {
 }
 
 fn json_response(request: RequestBuilder) -> Result<(u16, Value), Error> {
-    let (status, body) = response_body(request)?;
+    let (status, body) = response_body(request.header(ACCEPT, "application/json"))?;
     let value = if body.is_empty() {
         Value::Null
     } else {

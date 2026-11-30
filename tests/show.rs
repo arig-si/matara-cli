@@ -44,8 +44,23 @@ fn watches_the_tree_until_a_question_is_addressed_to_the_caller() {
                         "asked_to":{"kind":"user","id":"owner"},"wait":true,"text":"Which port?"}])
                 })
             }
+            "/rest/v1/approval-requests?work_order_id=order&limit=100" => ok(json!([])),
             path if path.starts_with("/rest/v1/orders/order/history?order=desc&limit=8&kind=") => {
+                let kinds = path.split_once("&kind=").unwrap().1;
+                for kind in [
+                    "approval_request_raised",
+                    "approval_request_answered",
+                    "approval_request_closed",
+                ] {
+                    assert!(kinds.split(',').any(|requested| requested == kind));
+                }
                 ok(json!([
+                    {"kind":"approval_request_closed","work_item_id":"child","at":"2026-11-29T12:03:00Z",
+                     "actor":{"name":"build"},"detail":{"tool_name":"write_file","close_reason":"callback_lost"}},
+                    {"kind":"approval_request_answered","work_item_id":"child","at":"2026-11-29T12:02:00Z",
+                     "actor":{"name":"owner@example.com"},"detail":{"tool_name":"read_file","action":"allow_for_work_item"}},
+                    {"kind":"approval_request_raised","work_item_id":"child","at":"2026-11-29T12:01:00Z",
+                     "actor":{"name":"build"},"detail":{"tool_name":"read_file"}},
                     {"kind":"committed","work_item_id":"root","at":"2026-11-29T12:00:00Z",
                      "actor":{"name":"Planner"},"from_state":"in_handoff","to_state":"in_work"}
                 ]))
@@ -77,9 +92,20 @@ fn watches_the_tree_until_a_question_is_addressed_to_the_caller() {
     assert_eq!(rows[1]["needs_you"][0]["text"], "Which port?");
     assert_eq!(rows[1]["percent_spent"], 25);
     assert_eq!(rows[1]["trouble"].as_array().unwrap().len(), 2);
+    let sentences: Vec<_> = rows[1]["recent"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|event| event["sentence"].as_str().unwrap())
+        .collect();
     assert_eq!(
-        rows[1]["recent"][0]["sentence"],
-        "Planner took on “Example”."
+        sentences,
+        [
+            "build closed an approval request for “Implement it” · write_file · callback lost.",
+            "owner@example.com answered an approval request for “Implement it” · read_file · Allow for this Work Item.",
+            "build requested approval for “Implement it” · read_file.",
+            "Planner took on “Example”.",
+        ]
     );
 }
 

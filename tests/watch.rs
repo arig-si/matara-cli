@@ -43,6 +43,7 @@ fn sends_the_answer_and_displays_the_delivery() {
                     "text":"Which port?","wait":true}])
                 })
             }
+            ("GET", "/rest/v1/approval-requests?work_order_id=order&limit=100") => ok(json!([])),
             ("PUT", "/rest/v1/questions/q/answer") => {
                 assert_eq!(
                     serde_json::from_slice::<Value>(body).unwrap(),
@@ -93,7 +94,8 @@ fn shows_the_root_push_back_and_stops() {
             })),
             "/rest/v1/items/root" => ok(json!({"id":"root","push_back_count":2})),
             "/rest/v1/orders/order/questions?state=open&addressed_to=me&limit=100"
-            | "/rest/v1/revisions/rev/stations?limit=100" => ok(json!([])),
+            | "/rest/v1/revisions/rev/stations?limit=100"
+            | "/rest/v1/approval-requests?work_order_id=order&limit=100" => ok(json!([])),
             "/rest/v1/orders/order/history?kind=pushed_back&limit=100" => json_response(
                 StatusCode::OK,
                 json!({
@@ -119,4 +121,173 @@ fn shows_the_root_push_back_and_stops() {
         assert!(stderr.contains(text), "{stderr}");
     }
     assert!(!stderr.contains("A different issue"), "{stderr}");
+}
+
+#[test]
+fn answers_the_displayed_approval_while_paused_or_held() {
+    use std::{
+        io::{BufRead, BufReader},
+        sync::{atomic::AtomicUsize, mpsc},
+        thread,
+        time::Duration,
+    };
+
+    let phase = Arc::new(AtomicUsize::new(0));
+    let server_phase = phase.clone();
+    let url = server(move |method, uri, body| {
+        let phase = server_phase.load(Ordering::Relaxed);
+        let state = match phase {
+            0 => "paused",
+            3 => "accepted",
+            _ => "in_work",
+        };
+        let mut root = json!({"id":"root","state":state,"approval_waiting":phase < 3});
+        if matches!(phase, 1 | 2) {
+            root["held_kind"] = json!("held_crashes");
+            root["held_detail"] = json!("Runner paused");
+        }
+        let row = |id| {
+            json!({
+                "id":id,"station_name":"build","tool_name":"mcp__fixture__record","title":"Record",
+                "arguments":serde_json::from_str::<Value>(
+                r#"{"items":[{"label":"full nested argument","code":"\u009b","number":123456789012345678901}]}"#
+            ).unwrap(),
+                "offered_actions":["allow_once","reject"]
+            })
+        };
+        match (method, uri) {
+            ("GET", "/rest/v1/orders/order") => ok(json!({
+                "id":"order","root_item_id":"root","title":"Example","revision_id":"rev","floor_id":"floor",
+                "state": state,
+                "approval_waiting": phase < 3
+            })),
+            ("GET", "/rest/v1/items/root") => ok(root),
+            ("GET", "/rest/v1/orders/order/items?limit=100") => ok(json!([root])),
+            (
+                "GET",
+                "/rest/v1/orders/order/questions?state=open&addressed_to=me&limit=100"
+                | "/rest/v1/orders/order/questions?state=open&limit=100"
+                | "/rest/v1/revisions/rev/stations?limit=100"
+                | "/rest/v1/floors?limit=100"
+                | "/rest/v1/floors/floor/revisions?limit=100",
+            ) => ok(json!([])),
+            ("GET", path) if path.starts_with("/rest/v1/orders/order/history?") => ok(json!([])),
+            ("GET", "/rest/v1/approval-requests?work_order_id=order&limit=100") => match phase {
+                0 => json_response(
+                    StatusCode::OK,
+                    json!({
+                        "data":[row("original")], "next_after":"original"
+                    }),
+                ),
+                1 | 2 => ok(json!([row("replacement")])),
+                _ => ok(json!([])),
+            },
+            ("GET", "/rest/v1/approval-requests?work_order_id=order&limit=100&after=original") => {
+                ok(json!([row("replacement")]))
+            }
+            ("PUT", "/rest/v1/approval-requests/original/answer") => {
+                let body: Value = serde_json::from_slice(body).unwrap();
+                if phase == 0 {
+                    assert_eq!(body, json!({"action":"allow_for_work_item"}));
+                    json_response(
+                        StatusCode::UNPROCESSABLE_ENTITY,
+                        json!({
+                            "errors":{"action":["must be one of: allow_once, reject"]}
+                        }),
+                    )
+                } else {
+                    assert_eq!(body, json!({"action":"reject"}));
+                    server_phase.store(2, Ordering::Relaxed);
+                    json_response(
+                        StatusCode::CONFLICT,
+                        json!({
+                            "errors":{"detail":"ApprovalRequest was already answered"}
+                        }),
+                    )
+                }
+            }
+            ("PUT", "/rest/v1/approval-requests/replacement/answer") if phase == 2 => {
+                assert_eq!(
+                    serde_json::from_slice::<Value>(body).unwrap(),
+                    json!({"action":"allow_once"})
+                );
+                server_phase.store(3, Ordering::Relaxed);
+                ok(json!({"id":"replacement","state":"answered","action":"allow_once"}))
+            }
+            _ => panic!("unexpected {method} {uri}"),
+        }
+    });
+
+    let show = matara(&url, &["show", "order", "--watch"])
+        .output()
+        .unwrap();
+    assert!(show.status.success(), "{show:?}");
+    let shown = String::from_utf8(show.stdout).unwrap();
+    for phrase in [
+        "Needs you",
+        "original · build · mcp__fixture__record",
+        "full nested argument",
+        r"\u009b",
+        "123456789012345678901",
+        "Offered actions: allow_once, reject",
+        "Paused: the budget ran out · waiting for an approval",
+        "paused, budget used up · waiting for an approval",
+    ] {
+        assert!(shown.contains(phrase), "missing {phrase:?} in {shown}");
+    }
+
+    let refused = matara(
+        &url,
+        &["answer-approval", "original", "allow_for_work_item"],
+    )
+    .output()
+    .unwrap();
+    assert!(!refused.status.success());
+    assert!(
+        String::from_utf8_lossy(&refused.stderr).contains("must be one of: allow_once, reject")
+    );
+
+    let mut child = matara(&url, &["resume", "order"])
+        .stdin(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = child.stdin.take().unwrap();
+    let stderr = child.stderr.take().unwrap();
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+            if tx.send(line).is_err() {
+                break;
+            }
+        }
+    });
+
+    let wait_for = |phrase: &str| {
+        while !rx
+            .recv_timeout(Duration::from_secs(10))
+            .unwrap_or_else(|e| panic!("did not see {phrase:?}: {e}"))
+            .contains(phrase)
+        {}
+    };
+    wait_for("State     paused · waiting for an approval");
+    wait_for("[a1] ApprovalRequest original");
+    writeln!(input, "a1").unwrap();
+    wait_for("Enter one of: allow_once, reject");
+    phase.store(1, Ordering::Relaxed);
+    wait_for("State     waiting for an approval");
+    wait_for("[a1] ApprovalRequest replacement");
+    wait_for("The Work Order is on hold: Runner paused.");
+    let show = matara(&url, &["show", "order"]).output().unwrap();
+    assert!(show.status.success(), "{show:?}");
+    let shown = String::from_utf8(show.stdout).unwrap();
+    assert!(shown.contains("State   Waiting for an approval"), "{shown}");
+    assert!(shown.contains("The Work Order is on hold"), "{shown}");
+    writeln!(input, "reject").unwrap();
+    wait_for("ApprovalRequest was already answered");
+    wait_for("[a1] ApprovalRequest replacement");
+    writeln!(input, "a1\nallow_once").unwrap();
+    wait_for("Answered ApprovalRequest replacement with allow_once");
+    wait_for("State     accepted");
+    assert!(child.wait().unwrap().success());
 }
