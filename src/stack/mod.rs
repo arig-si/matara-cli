@@ -21,7 +21,7 @@ use settings::Settings;
 const COMPOSE: &str = include_str!("templates/compose.yaml");
 const COMPOSE_PROXY: &str = include_str!("templates/compose-proxy.yaml");
 const CLIPROXY_YAML: &str = include_str!("templates/cliproxy.yaml");
-const ENGINE_ENV_FILE: &str = "engine.env";
+const MATARA_ENV_FILE: &str = "matara.env";
 const EXTERNAL_PROXY_URL: &str = "EXTERNAL_MODEL_PROXY_URL";
 const EXTERNAL_PROXY_KEY_FILE: &str = "external-proxy-key";
 
@@ -78,14 +78,14 @@ impl Where {
 
 #[derive(Debug, Args)]
 struct Images {
-    /// The Phoenix engine image
+    /// The Matara image
     #[arg(
         long,
         value_name = "IMAGE",
-        env = "MATARA_STACK_ENGINE_IMAGE",
+        env = "MATARA_STACK_MATARA_IMAGE",
         default_value = concat!("ghcr.io/arig-si/matara:", env!("CARGO_PKG_VERSION"))
     )]
-    engine_image: String,
+    matara_image: String,
     /// Runner image when the Floor Revision chooses none
     #[arg(
         long,
@@ -110,7 +110,7 @@ pub struct UpArgs {
     at: Where,
     #[command(flatten)]
     images: Images,
-    /// The published engine port (default: the saved port, or 18080)
+    /// The published Matara port (default: the saved port, or 18080)
     #[arg(long, value_name = "PORT", env = "MATARA_STACK_PORT")]
     port: Option<u16>,
     /// The port of the model proxy's management API, used by `matara docker login` (127.0.0.1 only)
@@ -130,7 +130,7 @@ pub struct UpArgs {
 pub struct DownArgs {
     #[command(flatten)]
     at: Where,
-    /// Also delete the database, engine data, runner volumes and model proxy sign-ins
+    /// Also delete the database, Matara data, runner volumes and model proxy sign-ins
     #[arg(long)]
     remove_data: bool,
     /// Do not ask before deleting the data
@@ -186,11 +186,11 @@ fn up(a: &UpArgs) -> Result<(), String> {
     }
     write_files(&dir, a, port, &mut settings)?;
 
-    let mut services = vec!["up", "--detach", "--quiet-pull", "postgres", "engine"];
+    let mut services = vec!["up", "--detach", "--quiet-pull", "postgres", "matara"];
     if use_external {
-        say("Starting Postgres and the Phoenix engine with an external model proxy ...");
+        say("Starting Postgres and Matara with an external model proxy ...");
     } else {
-        say("Starting Postgres, the Phoenix engine and the model proxy ...");
+        say("Starting Postgres, Matara and the model proxy ...");
         services.push("model-proxy");
     }
     compose.run(&services)?;
@@ -243,15 +243,15 @@ fn external_proxy(args: &[String]) -> Result<(String, String), String> {
     Ok((address.to_string(), key.to_owned()))
 }
 
-/// A new stack folder may already contain the user-owned engine settings file.
+/// A new stack folder may already contain the user-owned Matara settings file.
 fn check_dir(dir: &Path) -> Result<(), String> {
     let fail = |e: std::io::Error| format!("{}: {e}", dir.display());
     if dir.exists() && !dir.join(settings::FILE).exists() {
         for entry in dir.read_dir().map_err(fail)? {
             let entry = entry.map_err(fail)?;
-            if entry.file_name() != ENGINE_ENV_FILE || !entry.path().is_file() {
+            if entry.file_name() != MATARA_ENV_FILE || !entry.path().is_file() {
                 return Err(format!(
-                    "{} is not empty and was not made by `matara docker up`: give a new folder or one containing only {ENGINE_ENV_FILE} with --dir",
+                    "{} is not empty and was not made by `matara docker up`: give a new folder or one containing only {MATARA_ENV_FILE} with --dir",
                     dir.display()
                 ));
             }
@@ -265,7 +265,7 @@ fn check_ports(
     dir: &Path,
     before: &Settings,
     compose: &Compose,
-    engine_port: u16,
+    matara_port: u16,
     proxy_port: u16,
     use_external: bool,
 ) -> Result<(), String> {
@@ -275,7 +275,7 @@ fn check_ports(
         Vec::new()
     };
     for (port, key, service, flag) in [
-        (engine_port, "MATARA_PORT", "engine", "--port"),
+        (matara_port, "MATARA_PORT", "matara", "--port"),
         (proxy_port, "PROXY_PORT", "model-proxy", "--proxy-port"),
     ] {
         if use_external && service == "model-proxy" {
@@ -303,7 +303,7 @@ fn write_files(dir: &Path, a: &UpArgs, port: u16, s: &mut Settings) -> Result<()
     s.set("PROXY_PORT", a.proxy_port.to_string());
     s.set("PROJECT", a.at.project()?);
     for (key, image) in [
-        ("IMAGE_ENGINE", &a.images.engine_image),
+        ("IMAGE_MATARA", &a.images.matara_image),
         ("IMAGE_RUNNER", &a.images.runner_image),
         ("IMAGE_DOCKER", &a.images.docker_image),
     ] {
@@ -363,7 +363,7 @@ fn wait_until_ready(url: &str, compose: &Compose) -> Result<(), String> {
         std::thread::sleep(Duration::from_secs(1));
     }
     Err(format!(
-        "Matara did not answer at {url} within 3 minutes. Check the engine logs for Compose project {}.",
+        "Matara did not answer at {url} within 3 minutes. Check the Matara logs for Compose project {}.",
         compose.project
     ))
 }
@@ -415,7 +415,7 @@ fn confirm() -> Result<bool, String> {
         return Err("--remove-data deletes everything Matara keeps on this machine: add --yes to confirm it without a terminal".to_owned());
     }
     eprint!(
-        "This deletes the database, engine data, runner volumes and model proxy sign-ins. Type yes to go on: "
+        "This deletes the database, Matara data, runner volumes and model proxy sign-ins. Type yes to go on: "
     );
     std::io::stderr().flush().ok();
     let mut line = String::new();

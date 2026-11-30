@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Build from sibling checkouts or pass their parent folder as SOURCES_DIR.
-# Set TAG to override the CLI package version, or ONLY to select engine, runner and docker.
+# Set TAG to override the CLI package version, or ONLY to select matara, runner and docker.
 set -euo pipefail
 
 cli_dir=$(cd "$(dirname "$0")/.." && pwd)
@@ -11,7 +11,7 @@ tag=${TAG:-$(awk -F '"' '
   in_package && /^[[:space:]]*version[[:space:]]*=/ { print $2; exit }
 ' "$cli_dir/Cargo.toml")}
 : "${tag:?Could not read the CLI package version from Cargo.toml}"
-only=${ONLY:-engine runner docker}
+only=${ONLY:-matara runner docker}
 
 wants() { [[ " $only " == *" $1 "* ]]; }
 build() {
@@ -22,7 +22,7 @@ build() {
   docker build --tag "$ref" "$@" "$sources/$checkout"
 }
 
-wants engine && build matara matara
+wants matara && build matara matara
 wants runner && build matarunner matarunner --no-cache-filter build --target "${RUNNER_TARGET:-image}"
 wants docker && build matara-docker matara-docker --no-cache-filter build
 echo done

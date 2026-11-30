@@ -3,7 +3,7 @@
 const PLACES: usize = 2;
 const NANO_PER_CENT: u64 = 10_000_000;
 
-/// Parses exact decimal dollars as signed nanodollars. The engine validates the budget.
+/// Parses exact decimal dollars as signed nanodollars. Matara validates the budget.
 pub fn dollars_to_nano(text: &str) -> Result<i64, String> {
     let t = text.trim();
     let t = t.strip_prefix('$').unwrap_or(t);

@@ -123,7 +123,7 @@ fn dry_run_describes_the_submit_without_writing() {
 }
 
 #[test]
-fn detached_create_sends_the_budget_for_the_engine_to_judge() {
+fn detached_create_sends_the_budget_for_matara_to_judge() {
     let url = server(|method, uri, body| match (method, uri) {
         ("GET", "/rest/v1/floors?limit=100") => ok(json!([{"id":"floor","name":"product"}])),
         ("POST", "/rest/v1/orders") => {

@@ -19,11 +19,11 @@ services:
       timeout: 2s
       retries: 30
 
-  engine:
-    image: ${IMAGE_ENGINE}
+  matara:
+    image: ${IMAGE_MATARA}
     init: true
     env_file:
-      - path: ./engine.env
+      - path: ./matara.env
         required: false
     environment:
       DATABASE_URL: ecto://matara:${POSTGRES_PASSWORD}@postgres/matara
@@ -31,11 +31,11 @@ services:
       PHX_HOST: localhost
       PHX_SCHEME: http
       PHX_PUBLIC_PORT: ${MATARA_PORT}
-      MATARA_RUNNER_URL: &engine_url http://engine:4000
+      MATARA_RUNNER_URL: &matara_url http://matara:4000
     ports:
       - "127.0.0.1:${MATARA_PORT}:4000"
     volumes:
-      - engine-data:/data
+      - matara-data:/data
     depends_on:
       postgres: {condition: service_healthy}
 
@@ -45,7 +45,7 @@ services:
     labels:
       matara.runtime-token-digest: "${RUNTIME_TOKEN_DIGEST:-}"
     environment:
-      MATARA_URL: *engine_url
+      MATARA_URL: *matara_url
       MATARA_TOKEN_FILE: /run/matara/runtime-token
       MATARA_DOCKER_INSTANCE: ${INSTANCE}
       MATARA_DOCKER_NETWORK: ${PROJECT}
@@ -58,10 +58,10 @@ services:
       - ./secrets/runtime-token:/run/matara/runtime-token:ro
       - ./secrets/{{PROXY_KEY_FILE}}:/run/matara/proxy-key:ro
     depends_on:
-      engine: {condition: service_started}
+      matara: {condition: service_started}
 
 {{PROXY_SERVICE}}
 volumes:
   pgdata:
-  engine-data:
+  matara-data:
 {{PROXY_VOLUME}}

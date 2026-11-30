@@ -1,6 +1,6 @@
 # matara-cli
 
-The `matara` command starts a local Matara stack with Docker or connects to an existing Matara via its REST API. Use it to load Floors, submit and follow Work Orders, and act on deliveries. For definitions of these terms, see the engine's [Concepts section](https://github.com/arig-si/matara#concepts).
+The `matara` command starts a local Matara stack with Docker or connects to an existing Matara via its REST API. Use it to load Floors, submit and follow Work Orders, and act on deliveries. For definitions of these terms, see Matara's [Concepts section](https://github.com/arig-si/matara#concepts).
 
 ## Install
 
@@ -29,9 +29,9 @@ matara docker up
 matara docker status
 ```
 
-Open `http://localhost:18080` or `http://127.0.0.1:18080` in your browser. On the first start, the engine creates the owner `owner@example.com` and prints the path to the sign-in password, which defaults to `~/.matara/docker/secrets/owner-password`. The CLI saves the address and an owner API token for subsequent commands. If you already have a different target selected, run `matara use http://localhost:18080` to switch to the local stack.
+Open `http://localhost:18080` or `http://127.0.0.1:18080` in your browser. On the first start, Matara creates the owner `owner@example.com` and prints the path to the sign-in password, which defaults to `~/.matara/docker/secrets/owner-password`. The CLI saves the address and an owner API token for subsequent commands. If you already have a different target selected, run `matara use http://localhost:18080` to switch to the local stack.
 
-The stack runs the Matara engine, PostgreSQL, the `matara-docker` runtime and, by default, a model proxy. The engine and built-in proxy are published only on `127.0.0.1`. The CLI uses `http://localhost:PORT`, while the runtime and runner containers reach the engine at `http://engine:4000` on the stack's Docker network.
+The stack runs Matara, PostgreSQL, the `matara-docker` runtime and, by default, a model proxy. Matara and the built-in proxy are published only on `127.0.0.1`. The CLI uses `http://localhost:PORT`, while the runtime and runner containers reach Matara at `http://matara:4000` on the stack's Docker network.
 
 CLI tokens are saved by address. If you change the port of an existing stack, save a valid owner API token for the new address in the CLI config.
 
@@ -39,30 +39,30 @@ To sign the built-in proxy in to a model provider, run `matara docker login clau
 
 Supply your own Station images as required by your Floor configuration. The published `matarunner` image is the default base runner. See the Floor folder format for loading a configuration. [FORMAT.md](FORMAT.md)
 
-Run `matara docker down` to stop the stack and retain its data. Use `--remove-data` to delete the database, engine data, runner volumes and proxy sign-ins after confirmation. Add `--yes` for noninteractive confirmation.
+Run `matara docker down` to stop the stack and retain its data. Use `--remove-data` to delete the database, Matara data, runner volumes and proxy sign-ins after confirmation. Add `--yes` for noninteractive confirmation.
 
-### Local stack settings
+### Settings
 
 Flags take precedence over environment variables.
 
 | Flag | Environment | Default |
 |---|---|---|
 | `--dir` | `MATARA_STACK_DIR` | `~/.matara/docker/` |
-| `--port` | `MATARA_STACK_PORT` | Saved engine port, or `18080` on first start |
+| `--port` | `MATARA_STACK_PORT` | Saved Matara port, or `18080` on first start |
 | `--proxy-port` | `MATARA_STACK_PROXY_PORT` | `18317` for the built-in proxy's management API |
-| `--engine-image` | `MATARA_STACK_ENGINE_IMAGE` | `ghcr.io/arig-si/matara:0.1.0` |
+| `--matara-image` | `MATARA_STACK_MATARA_IMAGE` | `ghcr.io/arig-si/matara:0.1.0` |
 | `--docker-image` | `MATARA_STACK_DOCKER_IMAGE` | `ghcr.io/arig-si/matara-docker:0.1.0` |
 | `--runner-image` | `MATARA_STACK_RUNNER_IMAGE` | `ghcr.io/arig-si/matarunner:0.1.0` |
 
 The defaults shown are the release images for CLI version `0.1.0`. Each CLI version uses its own version as the default tag for all three images. Docker pulls missing stack images, and the runtime pulls a missing Station image when starting a run. Use the image flags or their environment variables to select a different tag, registry or locally built image.
 
-For extra engine settings, put `NAME=value` lines in `engine.env` in the stack directory and run `matara docker up`. Compose reads this optional file using its env-file syntax and passes the settings to the engine container.
+For extra Matara settings, put `NAME=value` lines in `matara.env` in the stack directory and run `matara docker up`. Compose reads this optional file using its env-file syntax and passes the settings to the Matara container.
 
 To use an existing model proxy, pass `matara docker up --model-proxy http://proxy.example.com:8317 /path/to/proxy-key`. The URL must be reachable from the runner containers. The stack records the URL and copies the key to a private file. Pass `--model-proxy` each time you start the stack with that proxy. Running `up` without it restores the built-in proxy and its saved sign-ins.
 
 ## Connect to an existing Matara
 
-Use the engine's address and an API token issued by that Matara. For example, to list Work Orders:
+Use the Matara address and an API token it issued. For example, to list Work Orders:
 
 ```sh
 matara --url https://matara.example.com --token-file "$HOME/.config/matara/remote-token" wo list
@@ -104,7 +104,7 @@ matara wo show <id> [--watch]
 matara wo list [--floor FLOOR] [--all]
 ```
 
-`resume` shows the state, spend and open Questions returned by the engine, polling every two seconds. To answer a Question addressed to you, type its number, enter an answer, then enter a line containing only `.` to send it. Returned work includes the delivery message, attachments and review commands. A push back includes the Floor's reasons and the amend command. Ctrl-C detaches.
+`resume` shows the state, spend and open Questions returned by Matara, polling every two seconds. To answer a Question addressed to you, type its number, enter an answer, then enter a line containing only `.` to send it. Returned work includes the delivery message, attachments and review commands. A push back includes the Floor's reasons and the amend command. Ctrl-C detaches.
 
 `answer` sends the text or the contents of a UTF-8 file as written. It prints a one-line result and exits without opening the interactive view.
 
@@ -119,7 +119,7 @@ matara wo retry <item id> [--reason TEXT]
 matara wo budget <work order id> --add <USD>
 ```
 
-`retry` sends the Engine a request to release the hold on the given Work Item, with an optional reason. `budget` applies the dollar amount to the Work Order's root item. You can also give a Work Item id directly. Use a decimal amount such as `0.30` with up to two decimal places. Both commands send the action without a prompt. The Engine decides whether to allow it and the CLI prints any refusal.
+`retry` sends Matara a request to release the hold on the given Work Item, with an optional reason. `budget` applies the dollar amount to the Work Order's root item. You can also give a Work Item id directly. Use a decimal amount such as `0.30` with up to two decimal places. Both commands send the action without a prompt. Matara decides whether to allow it and the CLI prints any refusal.
 
 ## Download and review a delivery
 

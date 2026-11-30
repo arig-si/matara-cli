@@ -23,7 +23,7 @@ pub fn owner(compose: &Compose, dir: &Path, url: &str) -> Result<(), String> {
     }
 
     let answer = compose
-        .run(&["exec", "-T", "engine", "bin/first-owner", OWNER_EMAIL])
+        .run(&["exec", "-T", "matara", "bin/first-owner", OWNER_EMAIL])
         .map_err(|e| format!(
             "{e}\nIf the owner already exists, sign in at {url}/users/log-in and save a valid owner API token for {url} in the CLI config."
         ))?;
@@ -60,7 +60,7 @@ pub fn runtime(compose: &Compose, dir: &Path, url: &str) -> Result<String, Strin
     let token = compose.run(&[
         "exec",
         "-T",
-        "engine",
+        "matara",
         "sh",
         "-ec",
         r#"dir=$(mktemp -d)

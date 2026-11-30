@@ -19,7 +19,7 @@ fn free_port() -> u16 {
 }
 
 /// The fake Matara, listening on a free port a moment after this returns: `up` refuses a port that is taken, and
-/// waits for the engine to answer.
+/// waits for Matara to answer.
 fn start_matara() -> u16 {
     let port = free_port();
     let app = Router::new()
@@ -63,7 +63,7 @@ echo "$@" >> "{d}/calls"
 case "$*" in
   *" bin/first-owner "*) printf '%s\n' 'Email: owner@example.com' 'Password: web-password' 'Token: mtr_owner_secret' ;;
   *"bin/runtime-token "*) printf '%s\n' 'mtr_runtime_secret' ;;
-  *" ps "*) echo '{{"Service":"engine","State":"running","Health":""}}'
+  *" ps "*) echo '{{"Service":"matara","State":"running","Health":""}}'
             echo '{{"Service":"runner-build","State":"running","Health":""}}' ;;
   *" run "*) if [ -f "{d}/run-output" ]; then cat "{d}/run-output"; fi
              if [ -f "{d}/run-hangs" ]; then exec sleep 30; fi
@@ -112,15 +112,15 @@ fn mode(p: &Path) -> u32 {
     std::fs::metadata(p).unwrap().permissions().mode() & 0o777
 }
 
-/// A proxy port for each engine port, the same one every time it is asked.
-fn proxy_port(engine: u16) -> u16 {
+/// A proxy port for each Matara port, the same one every time it is asked.
+fn proxy_port(matara_port: u16) -> u16 {
     static PORTS: Mutex<Vec<(u16, u16)>> = Mutex::new(Vec::new());
     let mut ports = PORTS.lock().unwrap();
-    if let Some((_, p)) = ports.iter().find(|(e, _)| *e == engine) {
+    if let Some((_, p)) = ports.iter().find(|(port, _)| *port == matara_port) {
         return *p;
     }
     let p = free_port();
-    ports.push((engine, p));
+    ports.push((matara_port, p));
     p
 }
 
@@ -247,7 +247,7 @@ fn without_docker_it_says_so() {
 }
 
 #[test]
-fn the_engine_and_model_proxy_are_bound_to_loopback() {
+fn matara_and_the_model_proxy_are_bound_to_loopback() {
     let compose = include_str!("../src/stack/templates/compose.yaml");
     let proxy = include_str!("../src/stack/templates/compose-proxy.yaml");
     let published: Vec<_> = compose

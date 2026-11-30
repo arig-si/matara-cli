@@ -19,7 +19,7 @@ fn is_false(b: &bool) -> bool {
     !*b
 }
 
-/// The keys from `floor.yaml` that this engine uses.
+/// The keys from `floor.yaml` that Matara uses.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FloorFile {
