@@ -1,6 +1,10 @@
 # matara-cli
 
-The `matara` command starts a local Matara stack with Docker or connects to an existing Matara via its REST API. Use it to load Floors, submit and follow Work Orders, and act on deliveries. For definitions of these terms, see Matara's [Concepts section](https://github.com/arig-si/matara#concepts).
+[Install the `matara` command](#install), then run `matara docker up` to start a local Matara stack. See the [quickstart](https://github.com/arig-si/matara-ce#quickstart) for the full walk-through.
+
+Already have a Matara running? See [Connect to an existing Matara](#connect-to-an-existing-matara).
+
+Use the CLI to load Floors, submit and follow Work Orders, and act on deliveries. For definitions of these terms, see Matara's [Concepts section](https://github.com/arig-si/matara#concepts).
 
 ## Install
 
