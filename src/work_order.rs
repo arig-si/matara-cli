@@ -3,7 +3,11 @@
 
 use std::path::{Path, PathBuf};
 
+use reqwest::Method;
 use serde::Deserialize;
+use serde_json::{Value, json};
+
+use crate::api::{Client, Error, encode};
 
 /// The file a Work Order folder holds.
 pub const FOLDER_FILE: &str = "work-order.md";
@@ -159,6 +163,65 @@ pub fn first_heading(body: &str) -> Option<String> {
         }
     }
     None
+}
+
+/// Loads the Work Order's metadata. Its customer actions target the separate root item.
+pub fn order(client: &Client, id: &str) -> Result<Value, Error> {
+    let id = encode(id);
+    let mut response = client.get(&format!("/orders/{id}"))?;
+    Ok(response["data"].take())
+}
+
+pub fn root_id(order: &Value) -> Result<&str, String> {
+    order["root_item_id"]
+        .as_str()
+        .ok_or_else(|| "Matara returned no root item id for the Work Order".to_owned())
+}
+
+/// Resolve an order id to its root item. An id absent from orders is sent as an item id.
+pub fn order_or_item_id(client: &Client, id: &str) -> Result<String, String> {
+    match order(client, id) {
+        Ok(wo) => root_id(&wo).map(str::to_owned),
+        Err(Error::Refused(p)) if p.status == 404 => Ok(id.to_owned()),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+pub fn answer_question(client: &Client, question_id: &str, answer: &str) -> Result<(), Error> {
+    let path = format!("/questions/{}/answer", encode(question_id));
+    client.write(Method::PUT, &path, Some(&json!({ "answer": answer })))?;
+    Ok(())
+}
+
+pub fn item_action(
+    client: &Client,
+    item_id: &str,
+    action: &str,
+    body: &Value,
+) -> Result<Value, Error> {
+    let path = format!("/items/{}/actions/{action}", encode(item_id));
+    let (_, mut response) = client.write(Method::POST, &path, Some(body))?;
+    Ok(response["data"].take())
+}
+
+/// Open Questions in Matara's order, optionally limited to the caller.
+pub fn open_questions(client: &Client, id: &str, for_me: bool) -> Result<Vec<Value>, Error> {
+    let query = if for_me {
+        "state=open&addressed_to=me"
+    } else {
+        "state=open"
+    };
+    client.list(&format!("/orders/{}/questions?{query}", encode(id)))
+}
+
+/// Events of this kind for the Work Order's own item, oldest first.
+pub fn root_events(client: &Client, id: &str, root: &str, kind: &str) -> Result<Vec<Value>, Error> {
+    let id = encode(id);
+    Ok(client
+        .list(&format!("/orders/{id}/history?kind={kind}"))?
+        .into_iter()
+        .filter(|e| e["work_item_id"] == root)
+        .collect())
 }
 
 #[cfg(test)]

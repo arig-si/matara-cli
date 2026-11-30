@@ -41,14 +41,17 @@ impl Settings {
         self.0.insert(key.to_owned(), value.into());
     }
 
+    pub fn remove(&mut self, key: &str) {
+        self.0.remove(key);
+    }
+
     /// The secret `key`, made on first use and the same afterwards.
     pub fn secret(&mut self, key: &str) -> String {
         self.0.entry(key.to_owned()).or_insert_with(random).clone()
     }
 }
 
-/// 64 hex characters from two random UUIDs (244 random bits). Hex is also valid base64, which the engine's secret
-/// key must be, and has nothing that needs quoting in a URL or a file.
+/// 64 hex characters from two random UUIDs (244 random bits), safe in URLs and dotenv files.
 fn random() -> String {
     format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple())
 }

@@ -34,12 +34,6 @@ pub fn preflight() -> Result<(), String> {
     Ok(())
 }
 
-pub fn image_present(image: &str) -> Result<bool, String> {
-    Ok(docker(&["image", "inspect", "--format", "{{.Id}}", image])?
-        .status
-        .success())
-}
-
 /// The stack's compose project: the files in `dir`, and the project's name.
 pub struct Compose {
     dir: PathBuf,
@@ -101,6 +95,10 @@ impl Compose {
             "--env-file".into(),
             path(super::settings::FILE),
         ]);
+        if args.first() == Some(&"up") {
+            // Compose still prints the daemon error, without the progress that led to it.
+            all.extend(["--progress".into(), "quiet".into()]);
+        }
         all.extend(args.iter().map(|a| (*a).to_owned()));
         all
     }
@@ -135,9 +133,8 @@ impl Compose {
     }
 }
 
-/// True when nothing on this machine listens on `port` of 127.0.0.1.
-pub fn port_free(port: u16) -> bool {
-    std::net::TcpListener::bind(("127.0.0.1", port)).is_ok()
+pub fn port_free(address: &str, port: u16) -> bool {
+    std::net::TcpListener::bind((address, port)).is_ok()
 }
 
 fn list(args: &[&str], instance: &str) -> Result<Vec<String>, String> {

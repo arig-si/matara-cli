@@ -1,26 +1,22 @@
-//! Matara's REST API: requests with the caller's token, retried with the same Idempotency-Key, and its Problems.
+//! Authenticated requests to Matara's REST API.
 
 use std::{
     io::Read,
-    path::Path,
     sync::mpsc::{self, Receiver, RecvTimeoutError},
-    thread::{self, sleep},
+    thread,
     time::Duration,
 };
 
 use reqwest::{
     Method, StatusCode,
-    blocking::{Body, Client as Http, RequestBuilder},
-    header::{CONTENT_LENGTH, CONTENT_TYPE, LOCATION},
+    blocking::{Client as Http, RequestBuilder, Response, multipart::Form},
+    header::LOCATION,
     redirect::Policy,
 };
 use serde_json::Value;
 
 use crate::term::printable;
 
-/// Attempts at a request before giving up, and the pause before each retry.
-const ATTEMPTS: usize = 3;
-const PAUSES: [Duration; 2] = [Duration::from_millis(500), Duration::from_millis(1500)];
 /// How long a request other than an upload waits for its answer. An upload has no limit, as a large File takes
 /// as long as it takes.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
@@ -36,7 +32,7 @@ enum Part {
 
 /// The body of an answer, read on another thread: a read that waits longer than the silence fails with
 /// `ErrorKind::TimedOut`.
-pub struct SilentBody {
+struct SilentBody {
     rx: Receiver<Part>,
     silence: Duration,
     chunk: Vec<u8>,
@@ -86,7 +82,7 @@ pub struct Client {
     token: String,
 }
 
-/// A refusal by Matara, as its `application/problem+json` says it.
+/// A refusal by Matara and the details returned in its JSON error.
 #[derive(Debug, Clone)]
 pub struct Problem {
     pub status: u16,
@@ -100,7 +96,7 @@ pub struct Problem {
 pub enum Error {
     /// Matara answered with an error status.
     Refused(Problem),
-    /// No answer, or an answer that could not be read, after every attempt.
+    /// No usable answer or an interrupted file transfer.
     Unreachable(String),
 }
 
@@ -129,22 +125,27 @@ impl Problem {
     }
 
     fn from_response(status: StatusCode, body: &[u8]) -> Problem {
-        let v: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
-        // Every string of a Problem is printed, so it is made printable here, once.
-        let text = |k: &str| v.get(k).and_then(Value::as_str).map(printable);
-        let fields = v
-            .get("errors")
-            .and_then(Value::as_array)
-            .map(|errors| {
-                errors
-                    .iter()
-                    .map(|e| {
-                        let s = |k: &str| printable(e.get(k).and_then(Value::as_str).unwrap_or(""));
-                        (s("pointer"), s("code"), s("detail"))
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
+        let response: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
+        let errors = response.get("errors");
+        let detail = errors
+            .and_then(|errors| errors.get("detail"))
+            .and_then(Value::as_str)
+            .map(printable);
+        let mut fields = Vec::new();
+        if let Some(errors) = errors.and_then(Value::as_object) {
+            for (field, messages) in errors {
+                if let Some(messages) = messages.as_array() {
+                    let pointer = format!("/{}", field.replace('~', "~0").replace('/', "~1"));
+                    for message in messages.iter().filter_map(Value::as_str) {
+                        fields.push((
+                            printable(&pointer),
+                            "invalid_field".to_owned(),
+                            printable(message),
+                        ));
+                    }
+                }
+            }
+        }
         let fallback = printable(
             &String::from_utf8_lossy(body)
                 .trim()
@@ -154,42 +155,32 @@ impl Problem {
         );
         Problem {
             status: status.as_u16(),
-            code: text("code").unwrap_or_else(|| {
+            code: if fields.is_empty() {
                 status
                     .canonical_reason()
                     .unwrap_or("error")
                     .to_lowercase()
                     .replace(' ', "_")
-            }),
-            detail: text("detail").unwrap_or(if fallback.is_empty() {
-                "no detail given".to_owned()
             } else {
-                fallback
+                "invalid_field".to_owned()
+            },
+            detail: detail.unwrap_or_else(|| {
+                if !fields.is_empty() {
+                    "One or more fields are invalid.".to_owned()
+                } else if fallback.is_empty() {
+                    "no detail given".to_owned()
+                } else {
+                    fallback
+                }
             }),
             fields,
         }
     }
 }
 
-/// The body of a request, which can be sent again on a retry.
-pub enum Payload<'a> {
-    None,
-    Json(&'a Value),
-    File {
-        path: &'a Path,
-        size: u64,
-        media_type: &'a str,
-    },
-    /// Content already in memory, such as a packed Skill.
-    Bytes {
-        data: &'a [u8],
-        media_type: &'a str,
-    },
-}
-
 impl Client {
     pub fn new(base: String, token: String) -> Result<Client, String> {
-        let http = Http::builder()
+        let mut http = Http::builder()
             .connect_timeout(Duration::from_secs(15))
             // A connection nobody answers on is closed by the system, also where a read waits for it in the
             // background (see `open_silent`).
@@ -197,7 +188,12 @@ impl Client {
             .timeout(None)
             // A redirect would carry the token to another address; the user passes the final address instead.
             .redirect(Policy::none())
-            .user_agent(concat!("matara-cli/", env!("CARGO_PKG_VERSION")))
+            .retry(reqwest::retry::never())
+            .user_agent(concat!("matara-cli/", env!("CARGO_PKG_VERSION")));
+        if base.strip_prefix("http://").is_some_and(is_local) {
+            http = http.no_proxy();
+        }
+        let http = http
             .build()
             .map_err(|e| format!("cannot start an HTTP client: {e}"))?;
         let download_silence = std::env::var("MATARA_DOWNLOAD_SILENCE_SECS")
@@ -216,87 +212,32 @@ impl Client {
         &self.base
     }
 
-    /// Downloads `path` into a file made by `open` on each attempt, without a time limit, as a large File takes as
-    /// long as it takes.
+    /// Downloads into a file made by `open`, with an inactivity timeout.
     pub fn download(
         &self,
         path: &str,
         mut open: impl FnMut() -> std::io::Result<std::fs::File>,
     ) -> Result<(), Error> {
-        let url = format!("{}{path}", self.base);
-        let mut last = String::new();
-        for attempt in 0..ATTEMPTS {
-            if attempt > 0 {
-                sleep(PAUSES[attempt - 1]);
-            }
-            // Only a silence bounds the download, never its whole length.
-            let (status, mut body) = match self.open_silent(
-                self.http.get(&url).bearer_auth(&self.token),
-                self.download_silence,
-            ) {
-                Ok(r) => r,
-                Err(Error::Unreachable(e)) => {
-                    last = e;
-                    continue;
-                }
-                Err(e) => return Err(e),
-            };
-            if !status.is_success() {
-                let mut bytes = Vec::new();
-                let _ = body.read_to_end(&mut bytes);
-                let p = Problem::from_response(status, &bytes);
-                if matches!(status.as_u16(), 502..=504) {
-                    last = p.message();
-                    continue;
-                }
-                return Err(Error::Refused(p));
-            }
-            let mut file = open().map_err(|e| Error::Unreachable(format!("writing: {e}")))?;
-            match std::io::copy(&mut body, &mut file) {
-                Ok(_) => return Ok(()),
-                Err(e) => last = format!("the download was cut off: {e}"),
-            }
+        let (status, mut body) =
+            self.open_silent(self.request(Method::GET, path), self.download_silence)?;
+        if !status.is_success() {
+            let mut bytes = Vec::new();
+            let _ = body.read_to_end(&mut bytes);
+            return Err(Error::Refused(Problem::from_response(status, &bytes)));
         }
-        Err(Error::Unreachable(format!(
-            "GET {url} failed {ATTEMPTS} times; the last time: {last}"
-        )))
+        let mut file = open().map_err(|e| Error::Unreachable(format!("writing: {e}")))?;
+        std::io::copy(&mut body, &mut file)
+            .map_err(|e| Error::Unreachable(format!("the download was cut off: {e}")))?;
+        Ok(())
     }
 
-    /// Opens a Server-Sent Events stream, resuming after `last_seq`. One attempt: the caller reconnects. A read
-    /// that brings nothing for `silence` fails with `TimedOut`, so a dead connection is noticed; a stream that
-    /// keeps talking is never cut, however long it lives.
-    pub fn stream(
-        &self,
-        path: &str,
-        last_seq: i64,
-        silence: Duration,
-    ) -> Result<SilentBody, Error> {
-        let url = format!("{}{path}", self.base);
-        let req = self
-            .http
-            .get(&url)
-            .bearer_auth(&self.token)
-            .header("Accept", "text/event-stream")
-            .header("Last-Event-ID", last_seq.to_string());
-        let (status, mut body) = self.open_silent(req, silence)?;
-        if status.is_success() {
-            return Ok(body);
-        }
-        let mut bytes = Vec::new();
-        let _ = body.read_to_end(&mut bytes);
-        Err(Error::Refused(Problem::from_response(status, &bytes)))
-    }
-
-    /// Sends `req` and reads its answer on another thread, so that the caller waits at most `silence` for each
-    /// piece, and never for the whole body: reqwest's own request timeout is a deadline for the entire body, which
-    /// would cut a healthy stream. A thread left behind by a lost connection ends when the system closes it
-    /// (keep-alive) or the server does.
+    /// Reads on another thread to bound the wait for each part of a download.
     fn open_silent(
         &self,
         req: RequestBuilder,
         silence: Duration,
     ) -> Result<(StatusCode, SilentBody), Error> {
-        let (tx, rx) = mpsc::channel();
+        let (tx, rx) = mpsc::sync_channel(1);
         thread::spawn(move || {
             let mut resp = match req.send() {
                 Ok(r) => r,
@@ -346,150 +287,104 @@ impl Client {
     }
 
     pub fn get(&self, path: &str) -> Result<Value, Error> {
-        self.send(Method::GET, path, None, Payload::None)
-            .map(|(_, v)| v)
+        json_response(self.request(Method::GET, path).timeout(REQUEST_TIMEOUT))
+            .map(|(_, value)| value)
     }
 
     /// The body of a GET as it is, for a File's content.
     pub fn get_bytes(&self, path: &str) -> Result<Vec<u8>, Error> {
-        self.send_raw(Method::GET, path, None, Payload::None)
-            .map(|(_, body)| body)
+        let (_, body) = response_body(self.request(Method::GET, path).timeout(REQUEST_TIMEOUT))?;
+        Ok(body)
     }
 
-    /// Every item of a collection, following `next_cursor`.
+    /// Every item of a collection, following Phoenix's `next_after` cursor.
     pub fn list(&self, path: &str) -> Result<Vec<Value>, Error> {
         let sep = if path.contains('?') { '&' } else { '?' };
+        let first = format!("{path}{sep}limit=100");
+        let mut next = first.clone();
         let mut out = Vec::new();
-        let mut after: Option<String> = None;
         loop {
-            let page = match &after {
-                None => format!("{path}{sep}limit=200"),
-                Some(c) => format!("{path}{sep}limit=200&after={}", encode(c)),
+            let mut page = self.get(&next)?;
+            let data = page
+                .get_mut("data")
+                .and_then(Value::as_array_mut)
+                .ok_or_else(|| Error::Unreachable(format!("GET {next}: expected a data array")))?;
+            out.append(data);
+            let after = match page.get("next_after") {
+                None | Some(Value::Null) => return Ok(out),
+                Some(Value::String(cursor)) if !cursor.is_empty() => encode(cursor),
+                Some(Value::Number(cursor)) => cursor.to_string(),
+                _ => {
+                    return Err(Error::Unreachable(format!(
+                        "GET {next}: invalid next_after cursor"
+                    )));
+                }
             };
-            let v = self.get(&page)?;
-            if let Some(data) = v.get("data").and_then(Value::as_array) {
-                out.extend(data.iter().cloned());
-            }
-            match v.get("next_cursor").and_then(Value::as_str) {
-                Some(c) if !c.is_empty() => after = Some(c.to_owned()),
-                _ => return Ok(out),
-            }
+            next = format!("{first}&after={after}");
         }
     }
 
-    /// A write, sent with `key` as its Idempotency-Key on every attempt, so a retry after a lost answer gets the
-    /// first answer back instead of acting twice.
     pub fn write(
         &self,
         method: Method,
         path: &str,
-        key: &str,
-        payload: Payload<'_>,
+        body: Option<&Value>,
     ) -> Result<(u16, Value), Error> {
-        self.send(method, path, Some(key), payload)
+        let request = self.request(method, path).timeout(REQUEST_TIMEOUT);
+        json_response(match body {
+            Some(value) => request.json(value),
+            None => request,
+        })
     }
 
-    fn send(
-        &self,
-        method: Method,
-        path: &str,
-        key: Option<&str>,
-        payload: Payload<'_>,
-    ) -> Result<(u16, Value), Error> {
-        let (status, body) = self.send_raw(method.clone(), path, key, payload)?;
-        let v = if body.is_empty() {
-            Value::Null
-        } else {
-            serde_json::from_slice(&body).map_err(|e| {
-                Error::Unreachable(format!(
-                    "{method} {}{path}: the answer is not JSON: {e}",
-                    self.base
-                ))
-            })?
-        };
-        Ok((status, v))
+    pub fn upload(&self, path: &str, form: Form) -> Result<Value, Error> {
+        json_response(self.request(Method::POST, path).multipart(form)).map(|(_, value)| value)
     }
 
-    fn send_raw(
-        &self,
-        method: Method,
-        path: &str,
-        key: Option<&str>,
-        payload: Payload<'_>,
-    ) -> Result<(u16, Vec<u8>), Error> {
-        let url = format!("{}{path}", self.base);
-        let mut last = String::new();
-        for attempt in 0..ATTEMPTS {
-            if attempt > 0 {
-                sleep(PAUSES[attempt - 1]);
-            }
-            let mut req = self
-                .http
-                .request(method.clone(), &url)
-                .bearer_auth(&self.token);
-            if let Some(k) = key {
-                req = req.header("Idempotency-Key", k);
-            }
-            req = match attach(req, &payload) {
-                Ok(r) => r,
-                Err(e) => return Err(Error::Unreachable(e)),
-            };
-            let resp = match req.send() {
-                Ok(r) => r,
-                Err(e) => {
-                    last = describe(&e);
-                    continue;
-                }
-            };
-            let status = resp.status();
-            if let Some(e) = redirected(&resp) {
-                return Err(e);
-            }
-            let body = match resp.bytes() {
-                Ok(b) => b,
-                Err(e) => {
-                    last = format!("the answer from Matara was cut off: {}", describe(&e));
-                    continue;
-                }
-            };
-            if status.is_success() {
-                return Ok((status.as_u16(), body.to_vec()));
-            }
-            if matches!(status.as_u16(), 502..=504) {
-                last = Problem::from_response(status, &body).message();
-                continue;
-            }
-            return Err(Error::Refused(Problem::from_response(status, &body)));
-        }
-        Err(Error::Unreachable(format!(
-            "{method} {url} failed {ATTEMPTS} times; the last time: {last}"
-        )))
+    fn request(&self, method: Method, path: &str) -> RequestBuilder {
+        self.http
+            .request(method, format!("{}{path}", self.base))
+            .bearer_auth(&self.token)
     }
 }
 
-fn attach(req: RequestBuilder, payload: &Payload<'_>) -> Result<RequestBuilder, String> {
-    Ok(match payload {
-        Payload::None => req.timeout(REQUEST_TIMEOUT),
-        Payload::Json(v) => req.json(v).timeout(REQUEST_TIMEOUT),
-        Payload::Bytes { data, media_type } => req
-            .header(CONTENT_TYPE, *media_type)
-            .header(CONTENT_LENGTH, data.len())
-            .body(data.to_vec()),
-        Payload::File {
-            path,
-            size,
-            media_type,
-        } => {
-            let file = std::fs::File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
-            req.header(CONTENT_TYPE, *media_type)
-                .header(CONTENT_LENGTH, *size)
-                .body(Body::sized(file, *size))
-        }
-    })
+fn json_response(request: RequestBuilder) -> Result<(u16, Value), Error> {
+    let (status, body) = response_body(request)?;
+    let value = if body.is_empty() {
+        Value::Null
+    } else {
+        serde_json::from_slice(&body)
+            .map_err(|e| Error::Unreachable(format!("the answer from Matara is not JSON: {e}")))?
+    };
+    Ok((status, value))
+}
+
+fn response_body(request: RequestBuilder) -> Result<(u16, Vec<u8>), Error> {
+    let response = request
+        .send()
+        .map_err(|e| Error::Unreachable(describe(&e)))?;
+    if let Some(error) = redirected(&response) {
+        return Err(error);
+    }
+    let status = response.status();
+    let body = response.bytes();
+    if !status.is_success() {
+        return Err(Error::Refused(Problem::from_response(
+            status,
+            &body.unwrap_or_default(),
+        )));
+    }
+    let body = body.map_err(|e| {
+        Error::Unreachable(format!(
+            "the answer from Matara was cut off: {}",
+            describe(&e)
+        ))
+    })?;
+    Ok((status.as_u16(), body.to_vec()))
 }
 
 /// A redirect is never followed, so the token cannot travel to another address; it is reported with where it led.
-fn redirected(resp: &reqwest::blocking::Response) -> Option<Error> {
+fn redirected(resp: &Response) -> Option<Error> {
     if !resp.status().is_redirection() {
         return None;
     }
@@ -594,9 +489,9 @@ mod tests {
         }
         for bad in [
             "matara.example.com",
-            "ftp://x",
+            "ftp://example.com",
             "https://",
-            "https://x/?a=1",
+            "https://example.com/?a=1",
         ] {
             assert!(rest_base(bad).is_err(), "{bad}");
         }
@@ -615,7 +510,7 @@ mod tests {
         }
         for remote in [
             "http://matara.example.com",
-            "http://10.0.0.1:8080",
+            "http://192.0.2.1:8080",
             "http://localhost.example.com",
             "http://localhost@evil.example.com",
             "http://evil.example.com/localhost",
@@ -626,46 +521,21 @@ mod tests {
     }
 
     #[test]
-    fn waits_at_most_two_minutes_except_for_uploads() {
-        let http = Http::new();
-        let body = serde_json::json!({});
-        for payload in [Payload::None, Payload::Json(&body)] {
-            let req = attach(http.post("http://localhost/"), &payload)
-                .unwrap()
-                .build()
-                .unwrap();
-            assert_eq!(req.timeout(), Some(&REQUEST_TIMEOUT));
-        }
-        let file = tempfile::NamedTempFile::new().unwrap();
-        let upload = Payload::File {
-            path: file.path(),
-            size: 0,
-            media_type: "text/plain",
-        };
-        let req = attach(http.put("http://localhost/"), &upload)
-            .unwrap()
-            .build()
-            .unwrap();
-        assert_eq!(req.timeout(), None);
-    }
-
-    #[test]
     fn reads_a_problem() {
-        let body = br#"{"code":"invalid_field","detail":"One or more fields are invalid.","status":422,
-            "errors":[{"pointer":"/title","code":"too_long","detail":"title is at most 1000 characters"},
-                      {"pointer":"/due_on","code":"invalid_format","detail":"due_on must be YYYY-MM-DD"}]}"#;
+        let body = br#"{"errors":{"title":["title is at most 1000 characters"],
+                                   "due_on":["due_on must be YYYY-MM-DD"]}}"#;
         let p = Problem::from_response(StatusCode::UNPROCESSABLE_ENTITY, body);
         assert_eq!(p.fields.len(), 2);
         let m = p.message();
         assert!(m.contains("422 invalid_field"), "{m}");
         assert!(
-            m.contains("/due_on: due_on must be YYYY-MM-DD (invalid_format)"),
+            m.contains("/due_on: due_on must be YYYY-MM-DD (invalid_field)"),
             "{m}"
         );
 
         let p = Problem::from_response(
             StatusCode::CONFLICT,
-            "{\"code\":\"x\\u001b[2J\",\"detail\":\"a\\u001b]0;pwned\\u0007b\",\"errors\":[{\"pointer\":\"/t\",\"code\":\"c\",\"detail\":\"d\\r\"}]}".as_bytes(),
+            br#"{"errors":{"detail":"a]0;pwnedb"}}"#,
         );
         assert!(
             !p.message().chars().any(|c| c.is_control() && c != '\n'),
@@ -676,51 +546,6 @@ mod tests {
         assert_eq!(
             (p.code.as_str(), p.detail.as_str()),
             ("bad_gateway", "<html>bad gateway</html>")
-        );
-    }
-
-    /// The stream request must not carry a deadline for its whole body: a stream that keeps talking outlives
-    /// the silence it is allowed, and one that goes quiet fails with `TimedOut`.
-    #[test]
-    fn a_talking_stream_outlives_the_silence_and_a_quiet_one_fails() {
-        use std::io::{BufRead, BufReader, Write};
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = listener.local_addr().unwrap().port();
-        thread::spawn(move || {
-            let (mut sock, _) = listener.accept().unwrap();
-            let mut r = BufReader::new(sock.try_clone().unwrap());
-            let mut line = String::new();
-            while r.read_line(&mut line).unwrap() > 2 {
-                line.clear();
-            }
-            sock.write_all(b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ntransfer-encoding: chunked\r\n\r\n")
-                .unwrap();
-            for _ in 0..8 {
-                sock.write_all(b"d\r\n: heartbeat\n\n\r\n").unwrap();
-                sleep(Duration::from_millis(300));
-            }
-            sleep(Duration::from_secs(5));
-        });
-        let client =
-            Client::new(format!("http://127.0.0.1:{port}/rest/v1"), "t".to_owned()).unwrap();
-        let mut body = client.stream("/s", 0, Duration::from_secs(1)).unwrap();
-        let started = std::time::Instant::now();
-        let mut got = String::new();
-        let mut buf = [0u8; 64];
-        let err = loop {
-            match body.read(&mut buf) {
-                Ok(0) => panic!("ended"),
-                Ok(n) => got.push_str(&String::from_utf8_lossy(&buf[..n])),
-                Err(e) => break e,
-            }
-        };
-        assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
-        assert_eq!(got.matches(": heartbeat").count(), 8, "{got}");
-        // 8 x 0.3 s of talk is longer than the 1 s silence; then 1 s of quiet.
-        assert!(
-            started.elapsed() > Duration::from_millis(2900),
-            "{:?}",
-            started.elapsed()
         );
     }
 

@@ -8,15 +8,15 @@ use std::{
     process::Command,
 };
 
-use reqwest::Method;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 use crate::{
-    api::{Client, Error, Payload},
+    api::{Client, Error, encode},
     cli::Output,
     money,
     term::printable,
+    work_order::{item_action, order, root_events, root_id},
 };
 
 fn text(v: &Value, k: &str) -> String {
@@ -57,27 +57,6 @@ pub fn confirm(question: &str, yes: bool, what: &str) -> Result<(), String> {
     } else {
         Err(format!("did not {what}"))
     }
-}
-
-fn work_order(client: &Client, id: &str) -> Result<Value, String> {
-    client
-        .get(&format!("/work_orders/{id}"))
-        .map_err(|e| match e {
-            Error::Refused(p) if p.status == 404 => {
-                format!("no Work Order {id} that this token may see")
-            }
-            e => e.to_string(),
-        })
-}
-
-/// The Work Order's own `returned` events, oldest first. Its History lists child items' returns too.
-fn returns(client: &Client, id: &str) -> Result<Vec<Value>, String> {
-    Ok(client
-        .list(&format!("/work_orders/{id}/history?kind=returned"))
-        .map_err(|e| e.to_string())?
-        .into_iter()
-        .filter(|e| text(e, "work_item_id") == id)
-        .collect())
 }
 
 /// A name for a File from its label, which comes from the Floor and is not trusted: one path component of
@@ -233,8 +212,8 @@ pub fn download(
     force: bool,
     output: Output,
 ) -> Result<(), String> {
-    let wo = work_order(client, id)?;
-    let all = returns(client, id)?;
+    let wo = order(client, id).map_err(|e| e.to_string())?;
+    let all = root_events(client, id, root_id(&wo)?, "returned").map_err(|e| e.to_string())?;
     let ev = match round {
         None => all.last(),
         Some(n) => all.iter().rev().find(|e| e["attempt"].as_i64() == Some(n)),
@@ -314,7 +293,7 @@ pub fn download(
         // A part file of its own, made here: nothing the user had is ever removed or written over.
         let part = dir.join(format!(".{name}.{}.part", uuid::Uuid::new_v4().simple()));
         let mut made = false;
-        let got = client.download(&format!("/floors/{floor}/files/{sha}/content"), || {
+        let got = client.download(&format!("/floors/{floor}/files/{sha}"), || {
             if made {
                 OpenOptions::new().write(true).truncate(true).open(&part)
             } else {
@@ -374,246 +353,84 @@ pub fn download(
     Ok(())
 }
 
-/// The question asked before deciding, naming the round decided on.
-fn question(reject: bool, round: i64) -> String {
-    if reject {
-        format!("Reject round {round} and send it back to the Floor for another round?")
-    } else {
-        format!("Accept round {round}? This ends the Work Order, and cannot be undone.")
-    }
-}
-
-/// Accepts (`reason` None) or rejects the Work Order, after showing what is decided and asking. The Work
-/// Order is read again after the question, and nothing is sent if its round or State moved meanwhile.
-/// With `key` from a run that failed, the checks are left to Matara, which answers a repeat as it did the first.
-pub fn decide(
+/// Shows the current Work Order and asks before sending a customer action.
+pub fn act(
     client: &Client,
     id: &str,
-    reason: Option<&str>,
+    action: &str,
+    body: Value,
     yes: bool,
-    key: Option<&str>,
     output: Output,
 ) -> Result<(), String> {
-    let wo = work_order(client, id)?;
-    let state = text(&wo, "state");
-    let round = wo["attempt"].as_i64().unwrap_or(0);
-    let verb = if reason.is_some() { "reject" } else { "accept" };
-    if state != "in_review" && key.is_none() {
-        return Err(format!(
-            "Work Order {id} is {}, not returned for review, so it cannot be {verb}ed now",
-            printable(&state.replace('_', " "))
-        ));
-    }
+    let wo = order(client, id).map_err(|e| e.to_string())?;
+    let root = root_id(&wo)?;
+    let item = client
+        .get(&format!("/items/{}", encode(root)))
+        .map_err(|e| e.to_string())?;
+    let item = &item["data"];
+    let round = item["attempt"].as_i64().unwrap_or(1);
     eprintln!("Work Order  {}", printable(&text(&wo, "title")));
     eprintln!("Round       {round}");
-    eprintln!(
-        "Spent       {} of {}",
-        money::dollars_and_cents(nano(&wo, "spent_nano")),
-        money::dollars_and_cents(nano(&wo, "budget_nano"))
-    );
-    if let Some(r) = reason {
-        eprintln!("Reason      {}", printable(r.lines().next().unwrap_or("")));
-        if r.lines().count() > 1 {
-            eprintln!("            ({} lines)", r.lines().count());
-        }
-    }
-    confirm(
-        &question(reason.is_some(), round),
-        yes,
-        &format!("{verb} it"),
-    )?;
-    if key.is_none() {
-        let now = work_order(client, id)?;
-        let (s2, r2) = (text(&now, "state"), now["attempt"].as_i64().unwrap_or(0));
-        if s2 != state || r2 != round {
-            return Err(format!(
-                "Work Order {id} changed while you were asked: it is now {} in round {r2}. Nothing was sent; look again before you {verb}",
-                printable(&s2.replace('_', " "))
-            ));
-        }
-    }
-    let body = match reason {
-        Some(r) => json!({"reason": r}),
-        None => json!({}),
-    };
-    let key = key
-        .map(str::to_owned)
-        .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
-    let retry = format!(
-        "To finish without acting twice, run the same command again with --idempotency-key {key}"
-    );
-    let (_, v) = client
-        .write(
-            Method::POST,
-            &format!("/work_items/{id}/{verb}"),
-            &key,
-            Payload::Json(&body),
-        )
-        .map_err(|e| match e {
-            Error::Refused(p) if p.status == 409 => format!(
-                "Matara refused: {}. Someone may have decided it already; run matara wo resume {id} to see",
-                p.detail
-            ),
-            Error::Refused(p) if p.status == 422 && reason.is_some() => {
-                let fields: Vec<String> = p.fields.iter().map(|f| f.2.clone()).collect();
-                format!(
-                    "--reason: {}",
-                    if fields.is_empty() {
-                        p.detail.clone()
-                    } else {
-                        fields.join("; ")
-                    }
-                )
+    if action == "amend" && item["state"] == "pushed_back" {
+        let events = root_events(client, id, root, "pushed_back").map_err(|e| e.to_string())?;
+        if let Some(event) = events.last() {
+            let detail = &event["detail"];
+            if let (Some(number), Some(total)) =
+                (detail["round"].as_i64(), detail["rounds"].as_i64())
+            {
+                eprintln!("Push back   {number} of {total}");
             }
-            Error::Refused(p) if p.status < 500 => p.message(),
-            e => format!("{e}\nMatara may have done it. {retry}"),
-        })?;
-    eprintln!(
-        "Work Order {id} is {}.",
-        printable(&text(&v, "state").replace('_', " "))
-    );
-    match output {
-        Output::Json => println!("{}", pretty(&v)),
-        Output::Text => println!("{}", printable(&text(&v, "state"))),
-    }
-    Ok(())
-}
-
-/// What `wo amend` sends: the reply, and the changes to the Work Order that go with it.
-pub struct Amendment<'a> {
-    pub id: &'a str,
-    pub reply: &'a str,
-    pub title: Option<&'a str>,
-    pub request: Option<&'a str>,
-}
-
-/// The first line of `s`, and a note of how many more there are.
-fn first_line(s: &str) -> String {
-    let n = s.lines().count();
-    let first = printable(s.lines().next().unwrap_or(""));
-    if n > 1 {
-        format!("{first} (+{} more lines)", n - 1)
-    } else {
-        first
-    }
-}
-
-/// Answers a Work Order the Floor pushed back, after showing what is sent and asking. The Work Order is read
-/// again after the question, and nothing is sent if its State or push back round moved meanwhile. With `key`
-/// from a run that failed, the checks are left to Matara, which answers a repeat as it did the first.
-pub fn amend(
-    client: &Client,
-    a: &Amendment,
-    yes: bool,
-    key: Option<&str>,
-    output: Output,
-) -> Result<(), String> {
-    let id = a.id;
-    let wo = work_order(client, id)?;
-    let state = text(&wo, "state");
-    let round = wo["push_back_round"].as_i64().unwrap_or(0);
-    if state != "pushed_back" && key.is_none() {
-        return Err(format!(
-            "Work Order {id} is {}, not pushed back, so there is nothing to amend",
-            printable(&state.replace('_', " "))
-        ));
-    }
-    eprintln!("Work Order  {}", printable(&text(&wo, "title")));
-    match (state == "pushed_back", wo["handoff_rounds"].as_i64()) {
-        (true, Some(of)) => eprintln!("Push back   {round} of {of}"),
-        (true, None) => eprintln!("Push back   {round}"),
-        _ => {}
+            eprintln!("The Floor   {}", printable(&text(detail, "reasons")));
+        }
     }
     eprintln!(
         "Spent       {} of {}",
         money::dollars_and_cents(nano(&wo, "spent_nano")),
         money::dollars_and_cents(nano(&wo, "budget_nano"))
     );
-    if state == "pushed_back"
-        && let Ok(p) = crate::watch::pushed_back(client, id, &wo)
-        && !p.reasons.trim().is_empty()
-    {
-        eprintln!("The Floor   {}", first_line(&p.reasons));
+    if let Some(reason) = body["reason"].as_str() {
+        eprintln!("Reason      {}", printable(reason));
     }
-    eprintln!("Reply       {}", first_line(a.reply));
-    if let Some(t) = a.title {
-        eprintln!("New title   {}", printable(t));
-    }
-    if let Some(r) = a.request {
-        eprintln!("New request {}", first_line(r));
-    }
-    confirm(
-        "Send this to the Floor as your answer to its push back?",
-        yes,
-        "amend it",
-    )?;
-    if key.is_none() {
-        let now = work_order(client, id)?;
-        let (s2, r2) = (
-            text(&now, "state"),
-            now["push_back_round"].as_i64().unwrap_or(0),
-        );
-        if s2 != state || r2 != round {
-            return Err(format!(
-                "Work Order {id} changed while you were asked: it is now {} at push back {r2}. Nothing was sent; look again before you amend",
-                printable(&s2.replace('_', " "))
-            ));
+    for (field, label) in [
+        ("reply", "Reply"),
+        ("title", "New title"),
+        ("request", "New request"),
+    ] {
+        if let Some(value) = body[field].as_str() {
+            eprintln!(
+                "{label:<12}{}",
+                printable(value.lines().next().unwrap_or_default())
+            );
         }
     }
-    let mut body = json!({"reply": a.reply});
-    if let Some(t) = a.title {
-        body["title"] = json!(t);
-    }
-    if let Some(r) = a.request {
-        body["request"] = json!(r);
-    }
-    let key = key
-        .map(str::to_owned)
-        .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
-    let retry = format!(
-        "To finish without acting twice, run the same command again with --idempotency-key {key}"
-    );
-    let (_, v) = client
-        .write(
-            Method::POST,
-            &format!("/work_items/{id}/amend"),
-            &key,
-            Payload::Json(&body),
-        )
+    confirm(&question(action, round), yes, &format!("{action} it"))?;
+    let item = item_action(client, root, action, &body)
         .map_err(|e| match e {
-            Error::Refused(p) if p.status == 409 => format!(
-                "Matara refused: {}. Someone may have amended it already; run matara wo resume {id} to see",
-                p.detail
-            ),
-            Error::Refused(p) if p.status == 422 => {
-                let flag = |ptr: &str| match ptr {
-                    "/reply" => "--reply",
-                    "/title" => "--title",
-                    "/request" => "--request-file",
-                    _ => "the amendment",
-                };
-                if p.fields.is_empty() {
-                    format!("the amendment: {}", p.detail)
-                } else {
-                    p.fields
-                        .iter()
-                        .map(|f| format!("{}: {}", flag(&f.0), f.2))
-                        .collect::<Vec<_>>()
-                        .join("\n")
-                }
-            }
-            Error::Refused(p) if p.status < 500 => p.message(),
-            e => format!("{e}\nMatara may have done it. {retry}"),
+            Error::Unreachable(_) => format!("{e}\nMatara may have received the action. Check `matara wo show {id}` before sending it again."),
+            _ => e.to_string(),
         })?;
+    let state = text(&item, "state");
     eprintln!(
         "Work Order {id} is {}.",
-        printable(&text(&v, "state").replace('_', " "))
+        printable(&state.replace('_', " "))
     );
     match output {
-        Output::Json => println!("{}", pretty(&v)),
-        Output::Text => println!("{}", printable(&text(&v, "state"))),
+        Output::Json => println!("{}", pretty(&item)),
+        Output::Text => println!("{}", printable(&state)),
     }
     Ok(())
+}
+
+fn question(action: &str, round: i64) -> String {
+    match action {
+        "accept" => format!("Accept round {round}? This ends the Work Order and cannot be undone."),
+        "reject" => {
+            format!("Reject round {round} and send it back to the Floor for another round?")
+        }
+        "amend" => "Send this amendment to the Floor?".to_owned(),
+        "cancel" => "Cancel this Work Order? This ends it and cannot be undone.".to_owned(),
+        _ => unreachable!(),
+    }
 }
 
 #[cfg(test)]
@@ -652,14 +469,14 @@ mod tests {
     #[test]
     fn asks_about_the_round_shown() {
         assert_eq!(
-            question(false, 2),
-            "Accept round 2? This ends the Work Order, and cannot be undone."
+            question("accept", 2),
+            "Accept round 2? This ends the Work Order and cannot be undone."
         );
-        assert!(question(true, 3).starts_with("Reject round 3 "));
+        assert!(question("reject", 3).starts_with("Reject round 3 "));
     }
 
     #[test]
     fn shortens_ids() {
-        assert_eq!(short("01a21269-b270-7500-ba1d-ad5d1028ad8f"), "1028ad8f");
+        assert_eq!(short("00000000-0000-7000-8000-000012345678"), "12345678");
     }
 }

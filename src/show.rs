@@ -19,10 +19,11 @@ use crate::{
     create::{self, Sourced},
     money,
     term::printable,
+    work_order::{open_questions, order, root_events},
 };
 
 /// How often `--watch` reads the Work Order again.
-const WATCH_EVERY: Duration = Duration::from_secs(5);
+pub const WATCH_EVERY: Duration = Duration::from_secs(2);
 /// Reads that fail in a row before `--watch` gives up.
 const WATCH_FAILURES: usize = 10;
 /// History kinds that say something a person cares about; spend, sessions and cursors are left out.
@@ -84,73 +85,30 @@ pub struct Snapshot {
     pub items: Vec<Value>,
     pub fixed: Fixed,
     pub questions: Vec<Value>,
+    pub questions_for_caller: Vec<Value>,
     /// The latest events that matter, newest first.
     pub events: Vec<Value>,
     pub pushed_back: Option<Value>,
 }
 
-/// Reads the view. A redraw is three requests (the items, the open Questions, the latest History); the Stations,
-/// Floor and Revision are read on the first call and kept in `fixed`.
+/// Reads the Work Order, tree, Questions and recent History. Revision metadata is fetched once.
 pub fn fetch(client: &Client, id: &str, fixed: &mut Option<Fixed>) -> Result<Snapshot, Error> {
-    let items = client.list(&format!("/work_items?work_order_id={id}&order=tree"))?;
-    // The first item is the Work Order itself, in the Work Order's shape.
-    let wo = match items.first() {
-        Some(root) if text(root, "id") == id => root.clone(),
-        _ => client.get(&format!("/work_orders/{id}"))?,
-    };
-    let fixed = match fixed {
-        Some(f) => f.clone(),
-        None => {
-            let revision_id = text(&wo, "floor_revision_id");
-            let stations = client
-                .list(&format!(
-                    "/stations?floor_revision_id={}",
-                    encode(&revision_id)
-                ))
-                .unwrap_or_default()
-                .iter()
-                .map(|s| (text(s, "id"), shown(s, "name")))
-                .collect();
-            let floor = client
-                .get(&format!("/floors/{}", text(&wo, "floor_id")))
-                .map(|f| shown(&f, "name"))
-                .unwrap_or_default();
-            let revision = client
-                .get(&format!("/floor_revisions/{revision_id}"))
-                .ok()
-                .and_then(|r| r["number"].as_i64());
-            let f = Fixed {
-                stations,
-                floor,
-                revision,
-            };
-            *fixed = Some(f.clone());
-            f
-        }
-    };
-    // Only the Work Order's own item is asked of its customer, the person: the customer of a part is the Station
-    // that ordered it, so a Question on a part is never addressed to the person.
-    let questions = client
-        .list(&format!("/work_items/{id}/questions?state=open"))?
-        .into_iter()
-        .filter(|q| q["asked_to"]["kind"] != "station")
-        .collect();
-    let kinds: String = RECENT_KINDS.iter().map(|k| format!("&kind={k}")).collect();
-    let events = client.get(&format!(
-        "/work_orders/{id}/history?before_seq={}&limit={RECENT_SHOWN}{kinds}",
-        i64::MAX
-    ))?["data"]
-        .as_array()
-        .cloned()
-        .unwrap_or_default();
-    // With only `before_seq` Matara answers newest first.
-    let pushed_back = if text(&wo, "state") == "pushed_back" {
-        client.get(&format!(
-            "/work_orders/{id}/history?before_seq={}&limit=50&kind=pushed_back",
-            i64::MAX
-        ))?["data"]
-            .as_array()
-            .and_then(|a| a.iter().find(|e| text(e, "work_item_id") == id).cloned())
+    let wo = order(client, id)?;
+    let path = format!("/orders/{}", encode(id));
+    let root = text(&wo, "root_item_id");
+    let items = tree_order(client.list(&format!("{path}/items"))?, &root);
+    let fixed = fixed
+        .get_or_insert_with(|| revision_metadata(client, &wo))
+        .clone();
+    let questions = open_questions(client, id, false)?;
+    let questions_for_caller = open_questions(client, id, true)?;
+    let kinds = RECENT_KINDS.join(",");
+    let response = client.get(&format!(
+        "{path}/history?order=desc&limit={RECENT_SHOWN}&kind={kinds}"
+    ))?;
+    let events = response["data"].as_array().cloned().unwrap_or_default();
+    let pushed_back = if wo["state"] == "pushed_back" {
+        root_events(client, id, &root, "pushed_back")?.pop()
     } else {
         None
     };
@@ -159,9 +117,68 @@ pub fn fetch(client: &Client, id: &str, fixed: &mut Option<Fixed>) -> Result<Sna
         items,
         fixed,
         questions,
+        questions_for_caller,
         events,
         pushed_back,
     })
+}
+
+pub fn station_names(client: &Client, revision_id: &str) -> HashMap<String, String> {
+    client
+        .list(&format!("/revisions/{}/stations", encode(revision_id)))
+        .unwrap_or_default()
+        .iter()
+        .map(|s| (text(s, "id"), shown(s, "name")))
+        .collect()
+}
+
+fn revision_metadata(client: &Client, wo: &Value) -> Fixed {
+    let stations = station_names(client, &text(wo, "revision_id"));
+    let floor_id = text(wo, "floor_id");
+    let floor = client
+        .list("/floors")
+        .unwrap_or_default()
+        .into_iter()
+        .find(|f| f["id"] == floor_id)
+        .map(|f| shown(&f, "name"))
+        .unwrap_or_else(|| printable(&floor_id));
+    let revision = client
+        .list(&format!("/floors/{}/revisions", encode(&floor_id)))
+        .unwrap_or_default()
+        .into_iter()
+        .find(|r| r["id"] == wo["revision_id"])
+        .and_then(|r| r["number"].as_i64());
+    Fixed {
+        stations,
+        floor,
+        revision,
+    }
+}
+
+fn tree_order(items: Vec<Value>, root: &str) -> Vec<Value> {
+    let mut children: HashMap<String, Vec<Value>> = HashMap::new();
+    for item in items {
+        children
+            .entry(text(&item, "parent_id"))
+            .or_default()
+            .push(item);
+    }
+    let mut stack: Vec<_> = children
+        .remove("")
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|i| i["id"] == root)
+        .map(|i| (i, 0))
+        .collect();
+    let mut ordered = Vec::new();
+    while let Some((mut item, depth)) = stack.pop() {
+        if let Some(nested) = children.remove(&text(&item, "id")) {
+            stack.extend(nested.into_iter().rev().map(|i| (i, depth + 1)));
+        }
+        item["depth"] = json!(depth);
+        ordered.push(item);
+    }
+    ordered
 }
 
 #[derive(Debug, Serialize)]
@@ -342,7 +359,7 @@ fn trouble_of(item: &Value, root: bool, now: DateTime<Utc>) -> Vec<String> {
     };
     if let Some(why) = why {
         let clears = if root {
-            "An explicit retry, amend, reject or cancel clears the hold; this CLI has `matara wo amend` (for a push back) and `matara wo reject` (for a delivery), the others go through the API"
+            "An explicit retry, amend, reject or cancel clears the hold; this CLI has `matara wo amend` (for a push back), `matara wo reject` (for a delivery) and `matara wo cancel`"
         } else {
             "An explicit retry, amend, reject or cancel by the Station that ordered it clears the hold; the Floor Manager does that, or the API"
         };
@@ -373,6 +390,12 @@ fn trouble_of(item: &Value, root: bool, now: DateTime<Utc>) -> Vec<String> {
             _ => {}
         }
     }
+    if item["not_responding"].is_object() {
+        out.push(format!(
+            "its runner is not responding{}",
+            since(&item["not_responding"])
+        ));
+    }
     out
 }
 
@@ -382,7 +405,7 @@ fn sentence(
     stations: &HashMap<String, String>,
 ) -> String {
     let actor = {
-        let a = shown(e, "actor_name");
+        let a = shown(&e["actor"], "name");
         if a.is_empty() {
             "Someone".to_owned()
         } else {
@@ -424,6 +447,7 @@ fn sentence(
 pub fn analyze(s: &Snapshot, now: DateTime<Utc>) -> Report {
     let wo = &s.wo;
     let id = text(wo, "id");
+    let root = s.items.first().unwrap_or(&Value::Null);
     let state = text(wo, "state");
     let budget = nano(wo, "budget_nano");
     let spent = nano(wo, "spent_nano");
@@ -441,18 +465,16 @@ pub fn analyze(s: &Snapshot, now: DateTime<Utc>) -> Report {
         .collect();
 
     let mut needs = Vec::new();
-    for q in &s.questions {
+    for q in &s.questions_for_caller {
+        let station = name_of(&text(q, "asking_station_id"));
+        let waits = if q["wait"].as_bool().unwrap_or_default() {
+            " and waits for the answer"
+        } else {
+            ""
+        };
         needs.push(Need {
             kind: "question".to_owned(),
-            what: format!(
-                "{} asks you{}",
-                shown(&q["asked_by"], "name"),
-                if q["wait"].as_bool().unwrap_or(false) {
-                    " and waits for the answer"
-                } else {
-                    ""
-                }
-            ),
+            what: format!("{station} asks{waits}"),
             text: Some(shown(q, "text")),
             command: Some(format!("matara wo resume {id}")),
         });
@@ -461,7 +483,7 @@ pub fn analyze(s: &Snapshot, now: DateTime<Utc>) -> Report {
         "in_review" => needs.push(Need {
             kind: "review".to_owned(),
             what: "The Floor returned the Work Order for your review".to_owned(),
-            text: Some(short(&shown(wo, "result"), 400)).filter(|t| !t.is_empty()),
+            text: Some(short(&shown(root, "result"), 400)).filter(|t| !t.is_empty()),
             command: Some(format!(
                 "matara wo download {id}, then matara wo accept {id} or matara wo reject {id} --reason-file FILE"
             )),
@@ -470,12 +492,12 @@ pub fn analyze(s: &Snapshot, now: DateTime<Utc>) -> Report {
             let d = s.pushed_back.as_ref().map(|e| &e["detail"]);
             let round = d
                 .and_then(|d| d["round"].as_i64())
-                .or(wo["push_back_round"].as_i64());
+                .or(root["push_back_count"].as_i64());
             needs.push(Need {
                 kind: "push_back".to_owned(),
                 what: format!(
                     "The Floor pushed the request back{}",
-                    match (round, wo["handoff_rounds"].as_i64()) {
+                    match (round, d.and_then(|d| d["rounds"].as_i64())) {
                         (Some(r), Some(n)) => format!(" (push back {r} of {n})"),
                         _ => String::new(),
                     }
@@ -495,7 +517,7 @@ pub fn analyze(s: &Snapshot, now: DateTime<Utc>) -> Report {
         let st = text(i, "state");
         let since_at = when(i, "state_changed_at");
         let final_ = matches!(st.as_str(), "accepted" | "cancelled");
-        let station = name_of(&text(i, "supplying_station_id"));
+        let station = name_of(&text(i, "station_id"));
         let found = trouble_of(i, root, now);
         for what in &found {
             trouble.push(Trouble {
@@ -535,11 +557,11 @@ pub fn analyze(s: &Snapshot, now: DateTime<Utc>) -> Report {
             },
             own_spend_nano: nano(i, "own_spend_nano"),
             sent_back: (attempt - 1).max(0),
-            pushed_back: i["push_back_round"].as_i64().unwrap_or(0).max(0),
+            pushed_back: i["push_back_count"].as_i64().unwrap_or(0).max(0),
             activity,
         });
     }
-    let mut recent: Vec<Recent> = s
+    let recent: Vec<Recent> = s
         .events
         .iter()
         .take(RECENT_SHOWN)
@@ -549,20 +571,33 @@ pub fn analyze(s: &Snapshot, now: DateTime<Utc>) -> Report {
             sentence: sentence(e, &titles, &s.fixed.stations),
         })
         .collect();
-    recent.truncate(RECENT_SHOWN);
 
+    if state == "paused" {
+        needs.push(Need {
+            kind: "budget".to_owned(),
+            what: "The Work Order is paused because its budget ran out".to_owned(),
+            text: None,
+            command: None,
+        });
+    }
+    if root["held_kind"].is_string() && !matches!(state.as_str(), "accepted" | "cancelled") {
+        needs.push(Need {
+            kind: "hold".to_owned(),
+            what: "The Work Order is on hold".to_owned(),
+            text: None,
+            command: Some(format!("matara wo cancel {id}")),
+        });
+    }
     let waiting_question = s
         .questions
         .iter()
         .any(|q| q["wait"].as_bool().unwrap_or(false));
     let status = match state.as_str() {
         _ if waiting_question && !matches!(state.as_str(), "accepted" | "cancelled") => {
-            "waiting for your answer".to_owned()
+            "waiting for an answer".to_owned()
         }
         "in_handoff" => "the Floor is reading the request".to_owned(),
-        "in_work" if !s.questions.is_empty() => {
-            "being worked on; has a question for you".to_owned()
-        }
+        "in_work" if !s.questions.is_empty() => "being worked on with an open Question".to_owned(),
         "in_work" => "being worked on".to_owned(),
         "in_review" => "returned for your review".to_owned(),
         "pushed_back" => "pushed back, needs your reply".to_owned(),
@@ -575,10 +610,7 @@ pub fn analyze(s: &Snapshot, now: DateTime<Utc>) -> Report {
     Report {
         id,
         title: shown(wo, "title"),
-        settled: matches!(
-            state.as_str(),
-            "accepted" | "cancelled" | "in_review" | "pushed_back"
-        ) || !s.questions.is_empty(),
+        settled: matches!(state.as_str(), "accepted" | "cancelled") || !needs.is_empty(),
         state,
         status,
         submitted_at: submitted.map(|t| t.to_rfc3339()),
@@ -592,7 +624,7 @@ pub fn analyze(s: &Snapshot, now: DateTime<Utc>) -> Report {
         },
         floor: s.fixed.floor.clone(),
         revision: s.fixed.revision,
-        commitment: Some(shown(wo, "commitment")).filter(|c| !c.is_empty()),
+        commitment: Some(shown(root, "commitment")).filter(|c| !c.is_empty()),
         items,
         needs_you: needs,
         trouble,
@@ -606,7 +638,7 @@ fn clock(rfc: &str) -> String {
         .unwrap_or_default()
 }
 
-fn indent_block(s: &str, by: &str) -> String {
+pub(crate) fn indent_block(s: &str, by: &str) -> String {
     s.lines()
         .map(|l| format!("{by}{l}"))
         .collect::<Vec<_>>()
@@ -810,7 +842,7 @@ pub fn show(client: &Client, args: &ShowArgs, output: Output) -> Result<(), Stri
                         if report.settled {
                             "Stopped watching: the Work Order ended or is waiting for you."
                         } else {
-                            "Watching; Ctrl-C stops. Redrawn every 5 seconds."
+                            "Watching; Ctrl-C stops. Redrawn every 2 seconds."
                         }
                     ))?;
                 }
@@ -838,7 +870,7 @@ fn list_words(state: &str) -> &'static str {
 }
 
 pub fn list(client: &Client, args: &ListArgs, output: Output) -> Result<(), String> {
-    let mut query = Vec::new();
+    let mut path = "/orders?order=desc".to_owned();
     if let Some(f) = &args.floor {
         let floor = create::find_floor(
             client,
@@ -847,22 +879,16 @@ pub fn list(client: &Client, args: &ListArgs, output: Output) -> Result<(), Stri
                 from: "--floor".to_owned(),
             },
         )?;
-        query.push(format!("floor_id={}", floor.id));
+        path.push_str(&format!("&floor_id={}", encode(&floor.id)));
     }
-    let base = if query.is_empty() {
-        "/work_orders".to_owned()
-    } else {
-        format!("/work_orders?{}", query.join("&"))
-    };
     let (rows, more) = if args.all {
-        (client.list(&base).map_err(problem)?, false)
+        (client.list(&path).map_err(problem)?, false)
     } else {
-        let sep = if query.is_empty() { '?' } else { '&' };
         let page = client
-            .get(&format!("{base}{sep}limit={LIST_PAGE}"))
+            .get(&format!("{path}&limit={LIST_PAGE}"))
             .map_err(problem)?;
         let rows = page["data"].as_array().cloned().unwrap_or_default();
-        let more = page["next_cursor"].as_str().is_some_and(|c| !c.is_empty());
+        let more = !page["next_after"].is_null();
         (rows, more)
     };
     let now = Utc::now();
@@ -937,7 +963,7 @@ mod tests {
 
     fn item(state: &str) -> Value {
         json!({"id": "i1", "title": "Build it", "state": state, "attempt": 1, "own_spend_nano": "0",
-               "supplying_station_id": "s1", "depth": 1,
+               "station_id": "s1", "depth": 1,
                "state_changed_at": "2026-11-28T13:00:00Z", "created_at": "2026-11-28T12:00:00Z",
                "wanted": {"value": "running", "reason": null, "detail": null, "since": "2026-11-28T13:00:00Z"},
                "actual": {"value": "running", "since": "2026-11-28T13:00:01Z", "crashes": 0},

@@ -1,5 +1,5 @@
 //! A Floor definition: one Floor Revision as a folder (`floor.yaml`, `stations/<name>/{prompt,job}.md`,
-//! `skills/<name>/`). Read and checked from a folder, written to one, read from Matara, and compared.
+//! `skills/<name>/`). Read and checked from a folder, written to one, or assembled from Matara.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -9,33 +9,17 @@ use std::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
-use crate::{
-    api::Client,
-    archive::{self, Entry, Files, ignorable, sha256_hex},
-};
-
-pub const MAX_PROMPT: usize = 10_000;
-pub const MAX_JOB: usize = 500;
-pub const MAX_TITLE: usize = 200;
-const MAX_JSON: usize = 65_536;
+use crate::archive::{self, Entry, Files, ignorable};
 
 fn five() -> i64 {
     5
-}
-
-fn no_object() -> Value {
-    Value::Object(Map::new())
-}
-
-fn is_no_object(v: &Value) -> bool {
-    v.as_object().is_some_and(Map::is_empty)
 }
 
 fn is_false(b: &bool) -> bool {
     !*b
 }
 
-/// What `floor.yaml` says. Every key is Matara's own name for it; an unknown key is an error.
+/// The keys from `floor.yaml` that this engine uses.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FloorFile {
@@ -45,10 +29,35 @@ pub struct FloorFile {
     pub handoff_rounds: i64,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub load_on_start: Vec<String>,
-    /// Settings of the components that run the Floor, by component name, stored on the Revision as they are.
-    #[serde(default = "no_object", skip_serializing_if = "is_no_object")]
-    pub runtime: Value,
+    #[serde(default, skip_serializing_if = "Runtime::is_empty")]
+    pub runtime: Runtime,
     pub top_group: Group,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Runtime {
+    #[serde(default, skip_serializing_if = "Docker::is_empty")]
+    docker: Docker,
+}
+
+impl Runtime {
+    fn is_empty(&self) -> bool {
+        self.docker.is_empty()
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Docker {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    image: Option<String>,
+}
+
+impl Docker {
+    fn is_empty(&self) -> bool {
+        self.image.is_none()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -90,8 +99,8 @@ pub struct Station {
 pub struct Profile {
     pub name: String,
     pub harness: String,
-    #[serde(default = "no_object", skip_serializing_if = "is_no_object")]
-    pub harness_settings: Value,
+    #[serde(default, skip_serializing_if = "Map::is_empty")]
+    pub harness_settings: Map<String, Value>,
     pub model: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effort: Option<String>,
@@ -169,7 +178,6 @@ pub fn read_directory(root: &Path) -> Result<FloorDef, Vec<String>> {
 
     let mut problems = Vec::new();
     let skills = read_skills(root, &mut problems);
-    check_file(&file, &mut problems);
     let skill_names: BTreeSet<&str> = skills.keys().map(String::as_str).collect();
     let mut station_names = BTreeSet::new();
     let mut group_names = BTreeSet::new();
@@ -235,31 +243,6 @@ fn sorted_children(dir: &Path) -> std::io::Result<Vec<(String, std::path::PathBu
     Ok(v)
 }
 
-fn check_file(f: &FloorFile, problems: &mut Vec<String>) {
-    if f.floor.trim().is_empty() {
-        problems.push("floor: the name of the Floor to load into is required".to_owned());
-    }
-    if f.handoff_rounds < 0 {
-        problems.push("handoff_rounds: an integer >= 0".to_owned());
-    }
-    let distinct: BTreeSet<&String> = f.load_on_start.iter().collect();
-    if f.load_on_start.len() > 25
-        || distinct.len() != f.load_on_start.len()
-        || !f.load_on_start.iter().all(|k| is_key(k))
-    {
-        problems.push("load_on_start: a list of at most 25 distinct Keys".to_owned());
-    }
-    check_object("runtime", &f.runtime, problems);
-}
-
-fn check_object(what: &str, v: &Value, problems: &mut Vec<String>) {
-    if !v.is_object() {
-        problems.push(format!("{what}: an object"));
-    } else if v.to_string().len() > MAX_JSON {
-        problems.push(format!("{what}: more than {MAX_JSON} bytes as JSON"));
-    }
-}
-
 fn read_group(
     g: &mut Group,
     at: &str,
@@ -269,11 +252,7 @@ fn read_group(
     group_names: &mut BTreeSet<String>,
     problems: &mut Vec<String>,
 ) {
-    if !is_key(&g.name) {
-        problems.push(format!(
-            "{at}.name: a Key (lowercase letters, digits and `-`, at most 64)"
-        ));
-    } else if !group_names.insert(g.name.clone()) {
+    if !group_names.insert(g.name.clone()) {
         problems.push(format!("{at}.name: group {:?} appears twice", g.name));
     }
     for (i, s) in g.stations.iter_mut().enumerate() {
@@ -309,7 +288,7 @@ fn read_group(
     }
 }
 
-fn read_text(path: &Path, limit: usize, what: &str, problems: &mut Vec<String>) -> Option<String> {
+fn read_text(path: &Path, what: &str, problems: &mut Vec<String>) -> Option<String> {
     let meta = std::fs::symlink_metadata(path).ok()?;
     if !meta.is_file() {
         problems.push(format!("{what}: not a regular file"));
@@ -326,10 +305,6 @@ fn read_text(path: &Path, limit: usize, what: &str, problems: &mut Vec<String>) 
         problems.push(format!("{what}: not UTF-8"));
         return None;
     };
-    let n = text.chars().count();
-    if n > limit {
-        problems.push(format!("{what}: {n} characters, at most {limit}"));
-    }
     Some(text)
 }
 
@@ -345,78 +320,18 @@ fn read_station(
         problems.push(format!(
             "{at}.name: a Key (lowercase letters, digits and `-`, at most 64)"
         ));
-    } else if station_names.contains(&s.name) {
-        problems.push(format!("{at}.name: Station {:?} appears twice", s.name));
-    }
-    station_names.insert(s.name.clone());
-    if s.title
-        .as_ref()
-        .is_some_and(|t| t.chars().count() > MAX_TITLE)
-    {
-        problems.push(format!("{at}.title: at most {MAX_TITLE} characters"));
-    }
-    // A name that is not a Key could point anywhere: its files are not read.
-    if is_key(&s.name) {
+    } else {
+        if !station_names.insert(s.name.clone()) {
+            problems.push(format!("{at}.name: Station {:?} appears twice", s.name));
+        }
         let dir = root.join("stations").join(&s.name);
         let rel = format!("stations/{}", s.name);
         s.prompt = read_text(
             &dir.join("prompt.md"),
-            MAX_PROMPT,
             &format!("{rel}/prompt.md"),
             problems,
         );
-        s.job = read_text(
-            &dir.join("job.md"),
-            MAX_JOB,
-            &format!("{rel}/job.md"),
-            problems,
-        );
-    }
-    let mut seen = BTreeSet::new();
-    for (i, p) in s.profiles.iter().enumerate() {
-        let w = format!("{at}.profiles[{i}]");
-        for (k, v, lim) in [
-            ("name", &p.name, 64),
-            ("harness", &p.harness, 64),
-            ("model", &p.model, 200),
-            ("when", &p.when, 500),
-        ] {
-            if v.is_empty() || v.chars().count() > lim {
-                problems.push(format!(
-                    "{w}.{k}: required, a string of at most {lim} characters"
-                ));
-            }
-        }
-        if !p.name.is_empty() && !is_key(&p.name) {
-            problems.push(format!("{w}.name: a Key"));
-        }
-        if !seen.insert(&p.name) {
-            problems.push(format!(
-                "{w}.name: {:?} appears twice in this Station",
-                p.name
-            ));
-        }
-        for (k, v, lim) in [("effort", &p.effort, 32), ("cost_hint", &p.cost_hint, 200)] {
-            if v.as_ref().is_some_and(|v| v.chars().count() > lim) {
-                problems.push(format!(
-                    "{w}.{k}: null or a string of at most {lim} characters"
-                ));
-            }
-        }
-        check_object(
-            &format!("{w}.harness_settings"),
-            &p.harness_settings,
-            problems,
-        );
-    }
-    if !s.profiles.is_empty() && s.profiles.iter().filter(|p| p.recommended).count() != 1 {
-        problems.push(format!("{at}.profiles: exactly one must be recommended"));
-    }
-    let distinct: BTreeSet<&String> = s.skills.iter().collect();
-    if s.skills.len() > 100 || distinct.len() != s.skills.len() {
-        problems.push(format!(
-            "{at}.skills: a list of at most 100 distinct Skill names"
-        ));
+        s.job = read_text(&dir.join("job.md"), &format!("{rel}/job.md"), problems);
     }
     for k in &s.skills {
         if !skills.contains(k.as_str()) {
@@ -451,6 +366,7 @@ fn read_skills(root: &Path, problems: &mut Vec<String>) -> BTreeMap<String, File
             problems.push(format!("{w}: the Skill name must be a Key"));
         }
         let mut entries = Files::new();
+        let mut dirs = BTreeSet::new();
         let mut total = 0u64;
         for item in walkdir::WalkDir::new(&folder)
             .follow_links(false)
@@ -466,7 +382,7 @@ fn read_skills(root: &Path, problems: &mut Vec<String>) -> BTreeMap<String, File
                 }
             };
             let kind = item.file_type();
-            if kind.is_dir() {
+            if item.depth() == 0 {
                 continue;
             }
             let rel = item
@@ -477,7 +393,9 @@ fn read_skills(root: &Path, problems: &mut Vec<String>) -> BTreeMap<String, File
                 .map(|c| c.as_os_str().to_string_lossy())
                 .collect::<Vec<_>>()
                 .join("/");
-            if kind.is_symlink() {
+            if kind.is_dir() {
+                dirs.insert(rel);
+            } else if kind.is_symlink() {
                 match std::fs::read_link(item.path()) {
                     Ok(t) => {
                         entries.insert(rel, Entry::Link(t.to_string_lossy().into_owned()));
@@ -502,6 +420,7 @@ fn read_skills(root: &Path, problems: &mut Vec<String>) -> BTreeMap<String, File
                 problems.push(format!("{w}/{rel}: not a regular file"));
             }
         }
+        archive::keep_empty_dirs(&mut entries, dirs);
         problems.extend(
             archive::check(&entries)
                 .into_iter()
@@ -559,13 +478,6 @@ pub fn write_directory(def: &FloorDef, out: &Path, header: &str) -> Result<(), S
         }
     }
     for (name, entries) in &def.skills {
-        let problems = archive::check(entries);
-        if !problems.is_empty() {
-            return Err(format!(
-                "Skill {name:?} would write outside its folder: {}",
-                problems.join("; ")
-            ));
-        }
         let base = out.join("skills").join(name);
         std::fs::create_dir_all(&base).map_err(|e| io(&base, e))?;
         for (rel, entry) in entries {
@@ -574,6 +486,7 @@ pub fn write_directory(def: &FloorDef, out: &Path, header: &str) -> Result<(), S
                 std::fs::create_dir_all(parent).map_err(|e| io(parent, e))?;
             }
             match entry {
+                Entry::Directory => std::fs::create_dir_all(&p).map_err(|e| io(&p, e))?,
                 Entry::Link(target) => symlink(target, &p).map_err(|e| io(&p, e))?,
                 Entry::File { data, exec } => {
                     std::fs::write(&p, data).map_err(|e| io(&p, e))?;
@@ -613,7 +526,7 @@ fn set_executable(_: &Path, _: bool) -> std::io::Result<()> {
 
 // ------------------------------------------------------------------ reading a Revision from Matara
 
-fn text(v: &Value, k: &str) -> String {
+pub fn text(v: &Value, k: &str) -> String {
     v.get(k)
         .and_then(Value::as_str)
         .unwrap_or_default()
@@ -624,24 +537,22 @@ fn opt_text(v: &Value, k: &str) -> Option<String> {
     v.get(k).and_then(Value::as_str).map(str::to_owned)
 }
 
-/// The Revision as a definition: its tree (`GET /floor_revisions/{id}`, already read as `rev`) and its Skills with
-/// their archives.
-pub fn from_remote(client: &Client, floor_name: &str, rev: &Value) -> Result<FloorDef, String> {
+/// Assemble a definition from the Revision, its paged topology and its unpacked Skills.
+pub fn from_remote(
+    floor_name: &str,
+    rev: &Value,
+    groups: &[Value],
+    stations: &[Value],
+    skills: BTreeMap<String, Files>,
+) -> Result<FloorDef, String> {
     let id = text(rev, "id");
-    let list = |k: &str| {
-        rev.get(k)
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default()
-    };
-    let (groups, stations) = (list("groups"), list("stations"));
     let station_name: BTreeMap<String, String> = stations
         .iter()
         .map(|s| (text(s, "id"), text(s, "name")))
         .collect();
 
     let mut st_of: BTreeMap<String, Vec<Station>> = BTreeMap::new();
-    for s in &stations {
+    for s in stations {
         if s.get("prompt").is_none() {
             return Err(format!(
                 "Station {:?}: the token may not read prompts (Matara left the field out)",
@@ -679,7 +590,7 @@ pub fn from_remote(client: &Client, floor_name: &str, rev: &Value) -> Result<Flo
         });
     }
     let mut kids: BTreeMap<String, Vec<&Value>> = BTreeMap::new();
-    for g in &groups {
+    for g in groups {
         if let Some(p) = g.get("parent_group_id").and_then(Value::as_str) {
             kids.entry(p.to_owned()).or_default().push(g);
         }
@@ -711,35 +622,21 @@ pub fn from_remote(client: &Client, floor_name: &str, rev: &Value) -> Result<Flo
             groups,
         }
     }
-    let top_id = text(rev, "top_group_id");
     let top = groups
         .iter()
-        .find(|g| text(g, "id") == top_id)
+        .find(|g| g["parent_group_id"].is_null())
         .ok_or_else(|| format!("Revision {id}: Matara sent no top group"))?;
     let top_group = build(top, &kids, &mut st_of, &station_name);
-
-    let mut skills = BTreeMap::new();
-    let found = client
-        .list(&format!("/skills?floor_revision_id={id}"))
-        .map_err(|e| format!("listing the Skills of Revision {id}: {e}"))?;
-    for sk in found {
-        let (name, sha) = (text(&sk, "name"), text(&sk["archive"], "sha256"));
-        let data = client
-            .get_bytes(&format!(
-                "/floors/{}/files/{sha}/content",
-                text(&sk, "floor_id")
-            ))
-            .map_err(|e| format!("Skill {name:?}: reading its archive: {e}"))?;
-        if sha256_hex(&data) != sha {
-            return Err(format!(
-                "Skill {name:?}: the archive does not hash to its sha256"
-            ));
-        }
-        skills.insert(
-            name.clone(),
-            archive::unpack(&data).map_err(|e| format!("Skill {name:?}: {e}"))?,
-        );
+    // The REST API stores an open runtime object. Export the settings the folder supports.
+    let mut runtime = rev["runtime"].clone();
+    if let Some(settings) = runtime.as_object_mut() {
+        settings.retain(|name, _| name == "docker");
     }
+    if let Some(docker) = runtime.get_mut("docker").and_then(Value::as_object_mut) {
+        docker.retain(|name, _| name == "image");
+    }
+    let runtime = serde_json::from_value(runtime)
+        .map_err(|e| format!("Revision {id}: invalid runtime settings: {e}"))?;
     Ok(FloorDef {
         file: FloorFile {
             floor: floor_name.to_owned(),
@@ -748,11 +645,7 @@ pub fn from_remote(client: &Client, floor_name: &str, rev: &Value) -> Result<Flo
                 rev.get("load_on_start").cloned().unwrap_or_default(),
             )
             .unwrap_or_default(),
-            runtime: rev
-                .get("runtime")
-                .cloned()
-                .filter(Value::is_object)
-                .unwrap_or_else(no_object),
+            runtime,
             top_group,
         },
         skills,

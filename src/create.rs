@@ -1,15 +1,15 @@
 //! `matara wo create`: from a Work Order file to a Work Order on a Floor.
 
-use std::{
-    io::{IsTerminal, Write},
-    path::PathBuf,
-};
+use std::{io::Write, path::PathBuf};
 
-use reqwest::Method;
+use reqwest::{
+    Method,
+    blocking::multipart::{Form, Part},
+};
 use serde_json::{Map, Value, json};
 
 use crate::{
-    api::{self, Client, Error, Payload, Problem},
+    api::{Client, Error},
     cli::{CreateArgs, Output},
     inputs::{self, Input, human_size},
     money,
@@ -155,56 +155,18 @@ pub struct Floor {
     pub default_revision_id: String,
 }
 
-struct Customer {
-    id: String,
-    shown: String,
-}
-
-/// Runs the command. `Err` is the message to print; nothing was created when it is returned before the create.
-pub fn run(
-    args: &CreateArgs,
-    plan: &Plan,
-    client: &std::sync::Arc<Client>,
-    output: Output,
-) -> Result<(), String> {
+/// Sends the Work Order, then monitors it unless detached.
+pub fn run(args: &CreateArgs, plan: &Plan, client: &Client, output: Output) -> Result<(), String> {
     let inputs = inputs::collect(&plan.input_paths, &plan.inputs_from)?;
-
-    let me = client.get("/me").map_err(|e| token_error(&e))?;
-    let my_id = text(&me, "id");
-    let is_user = text(&me, "kind") == "user";
-    if !me["station_id"].is_null() {
-        return Err("this token is a Station Worker's, and a Station Worker may not create Work Orders; use a token of a User or of a Service Account without a Station".to_owned());
-    }
-
     let floor_arg = plan.floor.as_ref().ok_or_else(|| {
         format!(
-            "no Floor: pass --floor with the Floor's name or id, e.g. --floor product-development, set `floor:` in {}, or set MATARA_FLOOR",
+            "no Floor: pass --floor with its name or id, set `floor:` in {}, or set MATARA_FLOOR",
             plan.file.display()
         )
     })?;
     let floor = find_floor(client, floor_arg)?;
-    check_floor_takes_work(client, &floor)?;
-
-    let customer = match &plan.customer {
-        Some(c) => find_customer(client, c, &me)?,
-        None if is_user => Customer {
-            id: my_id.clone(),
-            shown: format!("you, {}", person(&me)),
-        },
-        None => {
-            return Err(format!(
-                "this token is a Service Account's, which must name the Work Order's customer: pass --customer with a User's email or id, or set `customer:` in {}",
-                plan.file.display()
-            ));
-        }
-    };
-
-    if !inputs.is_empty() && !takes_attachments(client) {
-        return Err(NO_INPUTS_YET.to_owned());
-    }
-
-    let body = submit_body(plan, &floor, &customer, &inputs);
-    eprint!("{}", summary(plan, &floor, &customer, &inputs));
+    let body = submit_body(plan, &floor, &inputs);
+    eprint!("{}", summary(plan, &floor, &inputs));
 
     if args.dry_run {
         print_dry_run(client, &floor, &inputs, &body, output);
@@ -213,91 +175,61 @@ pub fn run(
     }
 
     crate::review::confirm("Create this Work Order?", args.yes, "create the Work Order")?;
-
     upload(client, &floor, &inputs)?;
 
-    let key = args
-        .idempotency_key
-        .clone()
-        .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
-    eprintln!(
-        "Creating it with Idempotency-Key {key}; if this run is cut short, rerun it with --idempotency-key {key}"
-    );
-    let created = match client.write(Method::POST, "/work_orders", &key, Payload::Json(&body)) {
-        Ok((_, v)) => v,
-        Err(Error::Unreachable(e)) => {
-            return Err(format!(
-                "{e}\nMatara may have created the Work Order. To finish without creating it twice, run the same command again with --idempotency-key {key}"
-            ));
-        }
-        Err(Error::Refused(p)) if p.status >= 500 => {
-            return Err(format!(
-                "{}\nMatara may have created the Work Order. To finish without creating it twice, run the same command again with --idempotency-key {key}",
-                p.message()
-            ));
-        }
-        Err(Error::Refused(p)) => return Err(refusal(&p, plan, &inputs)),
-    };
-
-    let id = text(&created, "id");
+    let (_, response) = client
+        .write(Method::POST, "/orders", Some(&body))
+        .map_err(|e| match &e {
+            Error::Unreachable(_) => format!("{e}\nMatara may have created the Work Order. Check `matara wo list` before submitting again."),
+            Error::Refused(p) if p.status == 401 => format!("{e}; check --token, --token-file or MATARA_TOKEN"),
+            Error::Refused(p) if p.status >= 500 => format!("{e}\nMatara may have created the Work Order. Check `matara wo list` before submitting again."),
+            Error::Refused(p) if !p.fields.is_empty() => {
+                let mut message = format!("Matara refused the Work Order ({})", p.status);
+                for (field, _, detail) in &p.fields {
+                    let source = match field.as_str() {
+                        "/floor_id" => floor_arg.from.as_str(),
+                        "/title" => plan.title.from.as_str(),
+                        "/budget_nano" => plan.budget_from.as_str(),
+                        "/customer_id" | "/customer_email" => plan.customer.as_ref().map_or("--customer", |c| &c.from),
+                        "/due_on" => plan.due.as_ref().map_or("--due", |d| &d.from),
+                        "/profile" => plan.profile.as_ref().map_or("--profile", |p| &p.from),
+                        "/attachments" => plan.inputs_from.as_str(),
+                        _ => field.as_str(),
+                    };
+                    message.push_str(&format!("\n  {source}: {detail}"));
+                }
+                message
+            }
+            _ => e.to_string(),
+        })?;
+    let created = &response["data"];
+    let id = created["id"]
+        .as_str()
+        .ok_or("Matara returned no Work Order id")?;
+    let state = text(created, "state").replace('_', " ");
     eprintln!(
         "Created Work Order {} on {}, {}.",
-        printable(&id),
+        printable(id),
         printable(&floor.name),
-        printable(&text(&created, "state").replace('_', " "))
+        printable(&state)
     );
     match output {
-        Output::Json => println!("{}", pretty(&created)),
+        Output::Json => println!("{}", pretty(created)),
         Output::Text => println!("{id}"),
     }
     let _ = std::io::stdout().flush();
-    if follows(args.detach) {
-        // The Work Order exists: a view that fails is not a failed create.
-        if let Err(e) = crate::watch::run(client.clone(), &id) {
-            eprintln!(
-                "The view stopped: {e}\nWork Order {id} was created. To follow it: matara wo resume {id}"
-            );
-        }
+    if !args.detach
+        && let Err(e) = crate::watch::run(client, id, false)
+    {
+        eprintln!(
+            "The view stopped: {e}\nWork Order {id} was created. To follow it: matara wo resume {id}"
+        );
     }
     Ok(())
 }
 
-/// Whether `create` stays attached: only with a person at a terminal on every side, so a script never blocks.
-fn follows(detach: bool) -> bool {
-    !detach
-        && std::io::stdin().is_terminal()
-        && std::io::stdout().is_terminal()
-        && std::io::stderr().is_terminal()
-}
-
-const NO_INPUTS_YET: &str = "this Matara cannot take file inputs yet: its POST /work_orders has no `attachments`. Nothing was uploaded or created; send the Work Order without --input (and without an inputs/ folder), or ask for a newer Matara";
-
-fn token_error(e: &Error) -> String {
-    match e {
-        Error::Refused(p) if p.status == 401 => format!(
-            "Matara did not accept the token ({}); check --token, --token-file or MATARA_TOKEN",
-            p.detail
-        ),
-        Error::Refused(p) if p.status == 404 => format!(
-            "no Matara API at this address ({}); check --url or MATARA_URL",
-            p.message()
-        ),
-        other => format!("{other}; check --url or MATARA_URL"),
-    }
-}
-
 fn text(v: &Value, k: &str) -> String {
     v.get(k).and_then(Value::as_str).unwrap_or("").to_owned()
-}
-
-fn person(v: &Value) -> String {
-    let (name, email) = (printable(&text(v, "name")), printable(&text(v, "email")));
-    match (name.is_empty(), email.is_empty()) {
-        (false, false) => format!("{name} <{email}>"),
-        (false, true) => name,
-        (true, false) => email,
-        (true, true) => printable(&text(v, "id")),
-    }
 }
 
 fn floor_of(v: &Value) -> Floor {
@@ -311,16 +243,18 @@ fn floor_of(v: &Value) -> Floor {
 /// The Floor whose id is `arg`, or whose `name` is exactly `arg`.
 pub fn find_floor(client: &Client, arg: &Sourced) -> Result<Floor, String> {
     let want = arg.value.as_str();
-    if is_id(want) {
-        match client.get(&format!("/floors/{want}")) {
-            Ok(v) => return Ok(floor_of(&v)),
-            Err(Error::Refused(p)) if p.status == 404 => {}
-            Err(e) => return Err(format!("{}: reading Floor {want}: {e}", arg.from)),
-        }
-    }
     let all = client
         .list("/floors")
         .map_err(|e| format!("{}: listing the Floors: {e}", arg.from))?;
+    if is_id(want)
+        && let Some(floor) = all.iter().find(|f| {
+            f["id"]
+                .as_str()
+                .is_some_and(|id| id.eq_ignore_ascii_case(want))
+        })
+    {
+        return Ok(floor_of(floor));
+    }
     let named: Vec<&Value> = all.iter().filter(|f| text(f, "name") == want).collect();
     match named.as_slice() {
         [one] => Ok(floor_of(one)),
@@ -358,100 +292,21 @@ pub fn find_floor(client: &Client, arg: &Sourced) -> Result<Floor, String> {
     }
 }
 
-/// Matara refuses a Work Order on a Revision with a group that has no Root Station; say so before uploading
-/// anything. When the groups cannot be read, the create itself decides.
-fn check_floor_takes_work(client: &Client, floor: &Floor) -> Result<(), String> {
-    let path = format!(
-        "/station_groups?floor_revision_id={}",
-        api::encode(&floor.default_revision_id)
-    );
-    let Ok(groups) = client.list(&path) else {
-        return Ok(());
-    };
-    let empty: Vec<String> = groups
-        .iter()
-        .filter(|g| g["root_station_id"].is_null())
-        .map(|g| text(g, "name"))
-        .collect();
-    if groups.is_empty() || !empty.is_empty() {
-        let which = if groups.is_empty() {
-            "it has no Station Groups".to_owned()
-        } else {
-            format!("its group {} has no Root Station", empty.join(", "))
-        };
-        return Err(printable(&format!(
-            "Floor {} cannot take Work Orders: on its default Revision {which}",
-            floor.name
-        )));
-    }
-    Ok(())
-}
-
-fn find_customer(client: &Client, c: &Sourced, me: &Value) -> Result<Customer, String> {
-    let want = c.value.trim();
-    let mine = text(me, "kind") == "user";
-    if is_id(want) {
-        let shown = if mine && want == text(me, "id") {
-            format!("you, {}", person(me))
-        } else {
-            match client.get(&format!("/users/{want}")) {
-                Ok(u) => person(&u),
-                Err(_) => format!("User {want}"),
-            }
-        };
-        return Ok(Customer {
-            id: want.to_owned(),
-            shown,
-        });
-    }
-    if !want.contains('@') {
-        return Err(format!(
-            "{}: `{want}` is neither an email nor a User id",
-            c.from
-        ));
-    }
-    if mine && text(me, "email").eq_ignore_ascii_case(want) {
-        return Ok(Customer {
-            id: text(me, "id"),
-            shown: format!("you, {}", person(me)),
-        });
-    }
-    let users = client.list("/users").map_err(|e| match e {
-        Error::Refused(p) if p.status == 403 => format!(
-            "{}: this token may not list Users, so it cannot find `{want}`; give the User's id instead",
-            c.from
-        ),
-        e => format!("{}: listing the Users: {e}", c.from),
-    })?;
-    users
-        .iter()
-        .find(|u| text(u, "email").eq_ignore_ascii_case(want))
-        .map(|u| Customer {
-            id: text(u, "id"),
-            shown: person(u),
-        })
-        .ok_or_else(|| format!("{}: no User has the email `{want}`", c.from))
-}
-
-/// Whether this Matara's submit takes `attachments`, read from its OpenAPI document. When the document says
-/// nothing either way, the create decides (and answers 422 for an unknown field).
-fn takes_attachments(client: &Client) -> bool {
-    let Ok(doc) = client.get("/openapi.json") else {
-        return true;
-    };
-    match doc.pointer("/components/schemas/SubmitBody/properties") {
-        Some(props) => props.get("attachments").is_some(),
-        None => true,
-    }
-}
-
-fn submit_body(plan: &Plan, floor: &Floor, customer: &Customer, inputs: &[Input]) -> Value {
+fn submit_body(plan: &Plan, floor: &Floor, inputs: &[Input]) -> Value {
     let mut b = Map::new();
     b.insert("floor_id".into(), json!(floor.id));
     b.insert("title".into(), json!(plan.title.value));
     b.insert("request".into(), json!(plan.request));
-    b.insert("budget_nano".into(), json!(plan.budget_nano.to_string()));
-    b.insert("customer_id".into(), json!(customer.id));
+    b.insert("budget_nano".into(), json!(plan.budget_nano));
+    if let Some(c) = &plan.customer {
+        let value = c.value.trim();
+        let field = if value.contains('@') {
+            "customer_email"
+        } else {
+            "customer_id"
+        };
+        b.insert(field.into(), json!(value));
+    }
     if let Some(a) = &plan.acceptance {
         b.insert("acceptance".into(), json!(a.value));
     }
@@ -471,16 +326,22 @@ fn submit_body(plan: &Plan, floor: &Floor, customer: &Customer, inputs: &[Input]
     Value::Object(b)
 }
 
-fn summary(plan: &Plan, floor: &Floor, customer: &Customer, inputs: &[Input]) -> String {
+fn summary(plan: &Plan, floor: &Floor, inputs: &[Input]) -> String {
     let mut s = String::new();
     let mut row = |k: &str, v: &str| s.push_str(&format!("{k:<10}{v}\n"));
     row(
         "Floor",
         &printable(&format!("{} ({})", floor.name, floor.id)),
     );
-    row("Title", &plan.title.value);
+    row("Title", &printable(&plan.title.value));
     row("Budget", &money::dollars_and_cents(plan.budget_nano));
-    row("Customer", &customer.shown);
+    row(
+        "Customer",
+        &plan
+            .customer
+            .as_ref()
+            .map_or_else(|| "you (submitter)".to_owned(), |c| printable(&c.value)),
+    );
     if let Some(d) = &plan.due {
         row("Due", &d.value);
     }
@@ -531,16 +392,18 @@ fn print_dry_run(client: &Client, floor: &Floor, inputs: &[Input], body: &Value,
     let mut seen = std::collections::HashSet::new();
     for i in inputs.iter().filter(|i| seen.insert(i.sha256.clone())) {
         uploads.push(json!({
-            "method": "PUT",
-            "url": format!("{}/floors/{}/files/{}", client.base(), floor.id, i.sha256),
+            "method": "POST",
+            "url": format!("{}/floors/{}/files", client.base(), floor.id),
             "path": i.path.display().to_string(),
             "size": i.size,
+            "field": "file",
+            "sha256": i.sha256,
             "content_type": i.media_type,
         }));
     }
     let create = json!({
         "method": "POST",
-        "url": format!("{}/work_orders", client.base()),
+        "url": format!("{}/orders", client.base()),
         "body": body,
     });
     match output {
@@ -557,7 +420,7 @@ fn print_dry_run(client: &Client, floor: &Floor, inputs: &[Input], body: &Value,
                     u["path"].as_str().unwrap_or("")
                 );
             }
-            println!("POST {}/work_orders", client.base());
+            println!("POST {}/orders", client.base());
             println!("{}", pretty(body));
         }
     }
@@ -569,77 +432,28 @@ fn upload(client: &Client, floor: &Floor, inputs: &[Input]) -> Result<(), String
         if !done.insert(i.sha256.clone()) {
             continue;
         }
-        let key = uuid::Uuid::new_v4().to_string();
-        let path = format!("/floors/{}/files/{}", floor.id, i.sha256);
-        let payload = Payload::File {
-            path: &i.path,
-            size: i.size,
-            media_type: &i.media_type,
+        let path = format!("/floors/{}/files", floor.id);
+        let upload = || {
+            let file = std::fs::File::open(&i.path).map_err(|e| e.to_string())?;
+            let part = Part::reader_with_length(file, i.size)
+                .file_name(i.label.clone())
+                .mime_str(&i.media_type)
+                .map_err(|e| e.to_string())?;
+            client
+                .upload(&path, Form::new().part("file", part))
+                .map_err(|e| e.to_string())
         };
-        client
-            .write(Method::PUT, &path, &key, payload)
-            .map_err(|e| {
-                format!(
-                    "uploading input {} ({}): {e}\nNothing was created.",
-                    i.label,
-                    i.path.display()
-                )
-            })?;
+        let response = upload()
+            .map_err(|e| format!("uploading input {} ({}): {e}", i.label, i.path.display()))?;
+        if response["data"]["sha256"] != i.sha256 {
+            return Err(format!(
+                "input {} changed while it was uploaded",
+                i.path.display()
+            ));
+        }
         eprintln!("Uploaded {} ({})", i.label, human_size(i.size));
     }
     Ok(())
-}
-
-/// Matara refused the create: name what to fix for each refused field, in Matara's words.
-fn refusal(p: &Problem, plan: &Plan, inputs: &[Input]) -> String {
-    if p.status == 422
-        && p.fields
-            .iter()
-            .any(|(ptr, code, _)| code == "unknown_field" && ptr.starts_with("/attachments"))
-    {
-        return format!(
-            "this Matara cannot take file inputs yet: it answered that `attachments` is not a known field. Nothing was created; the input files were uploaded to the Floor's Files and stay there unattached. Send the Work Order without inputs, or ask for a newer Matara.\n{}",
-            p.message()
-        );
-    }
-    let mut m = format!("Matara refused the Work Order ({} {})", p.status, p.code);
-    if p.fields.is_empty() {
-        m.push_str(&format!(": {}", p.detail));
-        return m;
-    }
-    for (ptr, _, detail) in &p.fields {
-        m.push_str(&format!("\n  {}: {detail}", source_of(ptr, plan, inputs)));
-    }
-    m
-}
-
-fn source_of(pointer: &str, plan: &Plan, inputs: &[Input]) -> String {
-    let file = plan.file.display();
-    let or = |s: &Option<Sourced>, fallback: &str| {
-        s.as_ref()
-            .map_or_else(|| fallback.to_owned(), |s| s.from.clone())
-    };
-    let mut parts = pointer.trim_start_matches('/').splitn(3, '/');
-    match parts.next().unwrap_or("") {
-        "floor_id" => or(&plan.floor, "--floor"),
-        "title" => plan.title.from.clone(),
-        "request" => format!("the request in {file}"),
-        "acceptance" => or(&plan.acceptance, "`acceptance:`"),
-        "budget_nano" => plan.budget_from.clone(),
-        "customer_id" => or(&plan.customer, "--customer"),
-        "due_on" => or(&plan.due, "--due"),
-        "profile" => or(&plan.profile, "--profile"),
-        "attachments" => match parts
-            .next()
-            .and_then(|n| n.parse::<usize>().ok())
-            .and_then(|n| inputs.get(n))
-        {
-            Some(i) => format!("input {} ({})", i.label, i.path.display()),
-            None => "the inputs".to_owned(),
-        },
-        "" => "the Work Order".to_owned(),
-        other => format!("`{other}`"),
-    }
 }
 
 fn pretty(v: &Value) -> String {
@@ -664,7 +478,6 @@ mod tests {
             dry_run: false,
             yes: false,
             detach: false,
-            idempotency_key: None,
         };
         f(&mut a);
         a
@@ -794,7 +607,7 @@ mod tests {
 
     #[test]
     fn knows_ids_and_dates() {
-        assert!(is_id("01a21258-d4f9-74d3-ba34-9c9f4f607bfd"));
+        assert!(is_id("00000000-0000-7000-8000-000087654321"));
         assert!(!is_id("product-development"));
         assert!(is_date("2026-12-31"));
         assert!(!is_date("2026-13-01") && !is_date("2026-1-01") && !is_date("tomorrow"));

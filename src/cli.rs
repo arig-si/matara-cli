@@ -41,7 +41,7 @@ pub struct Connection {
     )]
     pub url: Option<String>,
 
-    /// Access token (an API Token, mtr_…)
+    /// Access token
     #[arg(
         long,
         value_name = "TOKEN",
@@ -104,11 +104,10 @@ pub enum FloorCommand {
 const LOAD_HELP: &str = "\
 The folder holds `floor.yaml` (the Floor to load into, the Revision's settings, its Station Groups and Stations),
 `stations/<name>/prompt.md` and `job.md`, and `skills/<name>/`. It is checked completely before anything is sent.
-The Floor named in `floor.yaml` is created when Matara has none. Otherwise the Floor's default Revision (or
---from-revision) is forked and the folder is loaded into the fork; Work Orders already submitted stay on the
-Revision they froze. The result is read back and compared with the folder. Prints the Floor's and the new
-Revision's ids. The new Revision becomes the Floor's default only with --make-default, or when the Floor's default
-Revision is still empty (a Floor this load created, or one an earlier load left unfinished).
+The Floor named in `floor.yaml` is created when Matara has none. Load forks the Floor's default Revision or the
+Revision selected by --from-revision. It compares the new Revision with the folder and prints the Floor and Revision
+IDs. After a successful load, the fork becomes the default when based on the empty default Revision or when you
+pass --make-default. Submitted Work Orders keep their Revision.
 
 Example:
   matara floor load floors/product-development --make-default";
@@ -169,6 +168,12 @@ pub enum WorkOrderCommand {
     /// Follow a Work Order and answer its open Questions
     #[command(after_help = RESUME_EXAMPLE)]
     Resume(ResumeArgs),
+    /// Answer a Question and exit
+    Answer(AnswerArgs),
+    /// Retry a held Work Item
+    Retry(RetryArgs),
+    /// Add budget to a Work Order or Work Item
+    Budget(BudgetArgs),
     /// Save what a Work Order returned, to judge it before accepting
     #[command(after_help = DOWNLOAD_EXAMPLE)]
     Download(DownloadArgs),
@@ -181,6 +186,8 @@ pub enum WorkOrderCommand {
     /// Answer a Work Order the Floor pushed back, and send it back to the Floor
     #[command(after_help = AMEND_HELP)]
     Amend(AmendArgs),
+    /// Cancel a Work Order and stop its remaining work
+    Cancel(CancelArgs),
 }
 
 const SHOW_HELP: &str = "\
@@ -188,10 +195,10 @@ Reads Matara and tells, in plain words: the state and what to run next, the spen
 the Floor made, each item of the plan with its Station, state, time and spend (and what its agent last reported
 while it works), what waits on you (open Questions, a delivery to review, a push back), trouble (held, crashed,
 waiting for infrastructure, quiet agents) and the latest events. Text is the default; -o json gives the same as data.
---watch draws it again every few seconds, until the Work Order ends or needs you.
+--watch draws it again every two seconds, until the Work Order ends or needs you.
 
 Example:
-  matara wo show 01a21269-b270-7500-ba1d-ad5d1028ad8f --watch";
+  matara wo show 00000000-0000-7000-8000-000012345678 --watch";
 
 const LIST_HELP: &str = "\
 One line per Work Order: its state, spend of budget, age, title and id. The newest 20 unless --all. Text is the
@@ -206,7 +213,7 @@ pub struct ShowArgs {
     #[arg(value_name = "WORK_ORDER_ID")]
     pub work_order_id: String,
 
-    /// Draw it again every few seconds, until the Work Order ends or needs you
+    /// Draw it again every two seconds, until the Work Order ends or needs you
     #[arg(short, long)]
     pub watch: bool,
 }
@@ -226,31 +233,29 @@ const AMEND_HELP: &str = "\
 For a Work Order the Floor pushed back: `matara wo resume` shows why. Shows the title, the push back and what you
 send, then asks. The reply goes to the Floor as written, and the Work Order goes back to it for another look.
 --title and --request-file also change the Work Order's title and request. Without a terminal --yes is required.
-Nothing is sent if the Work Order moved while you were asked.
 
 Example:
-  matara wo amend 01a21269-b270-7500-ba1d-ad5d1028ad8f --reply-file answer.md";
+  matara wo amend 00000000-0000-7000-8000-000012345678 --reply-file answer.md";
 
 const ACCEPT_HELP: &str = "\
 Shows the title, the round and the spend, then asks. Accepting is final: the Work Order ends and cannot be sent
-back. Without a terminal --yes is required. Nothing is sent if the Work Order moved while you were asked.
-
+back. Without a terminal --yes is required.
 Example:
-  matara wo accept 01a21269-b270-7500-ba1d-ad5d1028ad8f";
+  matara wo accept 00000000-0000-7000-8000-000012345678";
 
 const REJECT_HELP: &str = "\
 Shows the title, the round and the spend, then asks. The reason goes to the Floor as written, and the Work Order
 goes back to work for another round. Without a terminal --yes is required.
 
 Example:
-  matara wo reject 01a21269-b270-7500-ba1d-ad5d1028ad8f --reason-file review.md";
+  matara wo reject 00000000-0000-7000-8000-000012345678 --reason-file review.md";
 
 const DOWNLOAD_EXAMPLE: &str = "\
 Saves every File of the delivery, checking its sha256, and clones a git bundle next to it when git is on PATH
 (no hooks run). Links are listed, not fetched. Prints the delivery's message, and the paths written on stdout.
 
 Example:
-  matara wo download 01a21269-b270-7500-ba1d-ad5d1028ad8f --out review/";
+  matara wo download 00000000-0000-7000-8000-000012345678 --out review/";
 
 #[derive(Debug, Args)]
 pub struct DownloadArgs {
@@ -280,10 +285,6 @@ pub struct AcceptArgs {
     /// Do not ask before accepting (required without a terminal)
     #[arg(short, long)]
     pub yes: bool,
-
-    /// The key a failed run printed, to retry it without acting twice
-    #[arg(long, value_name = "KEY")]
-    pub idempotency_key: Option<String>,
 }
 
 #[derive(Debug, Args)]
@@ -304,10 +305,6 @@ pub struct RejectArgs {
     /// Do not ask before rejecting (required without a terminal)
     #[arg(short, long)]
     pub yes: bool,
-
-    /// The key a failed run printed, to retry it without acting twice
-    #[arg(long, value_name = "KEY")]
-    pub idempotency_key: Option<String>,
 }
 
 #[derive(Debug, Args)]
@@ -336,18 +333,14 @@ pub struct AmendArgs {
     /// Do not ask before sending (required without a terminal)
     #[arg(short, long)]
     pub yes: bool,
-
-    /// The key a failed run printed, to retry it without acting twice
-    #[arg(long, value_name = "KEY")]
-    pub idempotency_key: Option<String>,
 }
 
 const RESUME_EXAMPLE: &str = "\
-Shows the Work Order's State, its spend and the open Questions to its customer, kept current, until it is
-accepted or cancelled. Type a Question's number to answer it. Ctrl-C detaches and leaves the Work Order as it is.
+Shows the Work Order's State, its spend and the open Questions to its customer, kept current, until
+it ends or needs a review or amendment. Type a Question's number to answer it. Ctrl-C detaches and leaves the Work Order as it is.
 
 Example:
-  matara wo resume 01a21269-b270-7500-ba1d-ad5d1028ad8f";
+  matara wo resume 00000000-0000-7000-8000-000012345678";
 
 #[derive(Debug, Args)]
 pub struct ResumeArgs {
@@ -356,12 +349,51 @@ pub struct ResumeArgs {
     pub work_order_id: String,
 }
 
+#[derive(Debug, Args)]
+#[command(group = clap::ArgGroup::new("answer").required(true).args(["text", "file"]))]
+pub struct AnswerArgs {
+    /// The Question's id
+    #[arg(value_name = "QUESTION_ID")]
+    pub question_id: String,
+
+    /// Send this answer as written
+    #[arg(long, value_name = "TEXT")]
+    pub text: Option<String>,
+
+    /// Send the answer from a UTF-8 file as written
+    #[arg(long, value_name = "FILE")]
+    pub file: Option<PathBuf>,
+}
+
+#[derive(Debug, Args)]
+pub struct RetryArgs {
+    /// The Work Item's id
+    #[arg(value_name = "ITEM_ID")]
+    pub item_id: String,
+
+    /// Record why the Work Item was retried
+    #[arg(long, value_name = "TEXT")]
+    pub reason: Option<String>,
+}
+
+#[derive(Debug, Args)]
+#[command(override_usage = "matara wo budget <work order id> --add <USD>")]
+pub struct BudgetArgs {
+    /// The Work Order's id or the Work Item's id
+    #[arg(value_name = "WORK_ORDER_ID")]
+    pub id: String,
+
+    /// Amount in dollars and cents, e.g. 12.50 or -0.30
+    #[arg(long, value_name = "USD", allow_hyphen_values = true)]
+    pub add: String,
+}
+
 const CREATE_EXAMPLE: &str = "\
 Flags win over the front matter, and the front matter over MATARA_FLOOR and the defaults.
 
 Example:
   export MATARA_URL=https://matara.example.com MATARA_TOKEN=mtr_...
-  matara wo create work-orders/mem-lite/ --floor product-development --budget 12.50";
+  matara wo create work-orders/example/ --floor product-development --budget 12.50";
 
 #[derive(Debug, Args)]
 pub struct CreateArgs {
@@ -385,7 +417,7 @@ pub struct CreateArgs {
     #[arg(short, long, value_name = "TITLE")]
     pub title: Option<String>,
 
-    /// Customer User, by email or id, or `customer:` in the front matter [default: you]
+    /// Customer email or person id, or `customer:` in the front matter [default: submitter]
     #[arg(long, value_name = "USER")]
     pub customer: Option<String>,
 
@@ -405,11 +437,27 @@ pub struct CreateArgs {
     #[arg(short, long)]
     pub yes: bool,
 
-    /// Print the result and exit, instead of following the Work Order in the terminal
+    /// Print the result and exit, instead of monitoring the Work Order
     #[arg(long)]
     pub detach: bool,
+}
 
-    /// The key a failed run printed, to retry it without creating the Work Order twice
-    #[arg(long, value_name = "KEY")]
-    pub idempotency_key: Option<String>,
+#[derive(Debug, Args)]
+#[command(group = clap::ArgGroup::new("why").args(["reason", "reason_file"]))]
+pub struct CancelArgs {
+    /// The Work Order's id
+    #[arg(value_name = "WORK_ORDER_ID")]
+    pub work_order_id: String,
+
+    /// Record why it was cancelled
+    #[arg(long, value_name = "TEXT")]
+    pub reason: Option<String>,
+
+    /// Read the reason from a file, sent as written
+    #[arg(long, value_name = "FILE")]
+    pub reason_file: Option<PathBuf>,
+
+    /// Do not ask before cancelling (required without a terminal)
+    #[arg(short, long)]
+    pub yes: bool,
 }

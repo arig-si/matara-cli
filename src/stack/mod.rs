@@ -6,7 +6,8 @@ mod login;
 mod settings;
 
 use std::{
-    io::{IsTerminal, Write},
+    fs,
+    io::{ErrorKind, IsTerminal, Write},
     path::{Path, PathBuf},
     time::{Duration, Instant},
 };
@@ -18,8 +19,11 @@ use docker::Compose;
 use settings::Settings;
 
 const COMPOSE: &str = include_str!("templates/compose.yaml");
-const WALGIT_TOML: &str = include_str!("templates/walgit.toml");
+const COMPOSE_PROXY: &str = include_str!("templates/compose-proxy.yaml");
 const CLIPROXY_YAML: &str = include_str!("templates/cliproxy.yaml");
+const ENGINE_ENV_FILE: &str = "engine.env";
+const EXTERNAL_PROXY_URL: &str = "EXTERNAL_MODEL_PROXY_URL";
+const EXTERNAL_PROXY_KEY_FILE: &str = "external-proxy-key";
 
 #[derive(Debug, Subcommand)]
 pub enum DockerCommand {
@@ -72,48 +76,30 @@ impl Where {
     }
 }
 
-/// The images of Matara's own. None is published yet: they are built on this machine with
-/// `scripts/build-local-images.sh`, and never pulled.
 #[derive(Debug, Args)]
 struct Images {
-    /// The Matara engine
+    /// The Phoenix engine image
     #[arg(
         long,
         value_name = "IMAGE",
         env = "MATARA_STACK_ENGINE_IMAGE",
-        default_value = "matara/engine:local"
+        default_value = concat!("ghcr.io/arig-si/matara:", env!("CARGO_PKG_VERSION"))
     )]
     engine_image: String,
-    /// floor-services, which matara-docker starts for each Floor
-    #[arg(
-        long,
-        value_name = "IMAGE",
-        env = "MATARA_STACK_FLOOR_SERVICES_IMAGE",
-        default_value = "matara/floor-services:local"
-    )]
-    floor_services_image: String,
-    /// The runner, which matara-docker starts for each Station
+    /// Runner image when the Floor Revision chooses none
     #[arg(
         long,
         value_name = "IMAGE",
         env = "MATARA_STACK_RUNNER_IMAGE",
-        default_value = "matara/matarunner:local"
+        default_value = concat!("ghcr.io/arig-si/matarunner:", env!("CARGO_PKG_VERSION"))
     )]
     runner_image: String,
-    /// walgit, the git storage
-    #[arg(
-        long,
-        value_name = "IMAGE",
-        env = "MATARA_STACK_WALGIT_IMAGE",
-        default_value = "matara/walgit:local"
-    )]
-    walgit_image: String,
-    /// matara-docker, the supervisor
+    /// The matara-docker runtime image
     #[arg(
         long,
         value_name = "IMAGE",
         env = "MATARA_STACK_DOCKER_IMAGE",
-        default_value = "matara/matara-docker:local"
+        default_value = concat!("ghcr.io/arig-si/matara-docker:", env!("CARGO_PKG_VERSION"))
     )]
     docker_image: String,
 }
@@ -124,14 +110,9 @@ pub struct UpArgs {
     at: Where,
     #[command(flatten)]
     images: Images,
-    /// The port of Matara on this machine (published on 127.0.0.1 only)
-    #[arg(
-        long,
-        value_name = "PORT",
-        env = "MATARA_STACK_PORT",
-        default_value_t = 18080
-    )]
-    port: u16,
+    /// The published engine port (default: the saved port, or 18080)
+    #[arg(long, value_name = "PORT", env = "MATARA_STACK_PORT")]
+    port: Option<u16>,
     /// The port of the model proxy's management API, used by `matara docker login` (127.0.0.1 only)
     #[arg(
         long,
@@ -140,16 +121,16 @@ pub struct UpArgs {
         default_value_t = 18317
     )]
     proxy_port: u16,
-    /// The token saved for the other commands is gone: revoke the old one and make a new one
-    #[arg(long)]
-    replace_token: bool,
+    /// Use an existing model proxy reachable from runners, with a key read from a file (default: built-in proxy)
+    #[arg(long, num_args = 2, value_names = ["URL", "KEY_FILE"], action = clap::ArgAction::Set)]
+    model_proxy: Option<Vec<String>>,
 }
 
 #[derive(Debug, Args)]
 pub struct DownArgs {
     #[command(flatten)]
     at: Where,
-    /// Also delete the data: the database, the files, the git storage and the model proxy's sign-ins
+    /// Also delete the database, engine data, runner volumes and model proxy sign-ins
     #[arg(long)]
     remove_data: bool,
     /// Do not ask before deleting the data
@@ -173,82 +154,138 @@ fn say(line: impl AsRef<str>) {
 fn up(a: &UpArgs) -> Result<(), String> {
     let dir = a.at.path()?;
     docker::preflight()?;
-    missing_images(&a.images)?;
-
     check_dir(&dir)?;
-    check_ports(&dir, &a.at.compose()?, a)?;
-    let url = write_files(&dir, a)?;
     let compose = a.at.compose()?;
-    say("Starting the database, storage, git storage, model proxy and Matara ...");
-    compose.run(&["up", "--detach", "--quiet-pull"])?;
-    wait_until_ready(&url, &compose)?;
-    wait_until_healthy(&compose, "walgit")?;
+    let mut settings = Settings::load(&dir)?;
+    let port = a
+        .port
+        .or_else(|| {
+            settings
+                .get("MATARA_PORT")
+                .and_then(|port| port.parse().ok())
+        })
+        .unwrap_or(18080);
+    let url = format!("http://localhost:{port}");
+    let external = a.model_proxy.as_deref().map(external_proxy).transpose()?;
+    let use_external = external.is_some();
+    check_ports(&dir, &settings, &compose, port, a.proxy_port, use_external)?;
+    if let Some((address, key)) = external {
+        if settings.get(EXTERNAL_PROXY_URL).is_none() && dir.join("compose.yaml").is_file() {
+            compose.run(&["rm", "--stop", "--force", "model-proxy"])?;
+        }
+        config::create_private_dir(&dir)?;
+        config::create_private_dir(&dir.join("secrets"))?;
+        write_file(
+            &dir.join("secrets").join(EXTERNAL_PROXY_KEY_FILE),
+            &key,
+            0o600,
+        )?;
+        settings.set(EXTERNAL_PROXY_URL, address);
+    } else {
+        settings.remove(EXTERNAL_PROXY_URL);
+    }
+    write_files(&dir, a, port, &mut settings)?;
 
-    let token = bootstrap::first_credential(&compose, &url, a.replace_token)?;
-    bootstrap::supervisor_identity(&url, &token, &dir.join("secrets/matara-docker-token"))?;
+    let mut services = vec!["up", "--detach", "--quiet-pull", "postgres", "engine"];
+    if use_external {
+        say("Starting Postgres and the Phoenix engine with an external model proxy ...");
+    } else {
+        say("Starting Postgres, the Phoenix engine and the model proxy ...");
+        services.push("model-proxy");
+    }
+    compose.run(&services)?;
+    wait_until_ready(&url, &compose)?;
+    bootstrap::owner(&compose, &dir, &url)?;
+
+    settings.set(
+        "RUNTIME_TOKEN_DIGEST",
+        bootstrap::runtime(&compose, &dir, &url)?,
+    );
+    settings.save(&dir)?;
     say("Starting matara-docker ...");
-    compose.run(&["--profile", "supervisor", "up", "--detach", "--quiet-pull"])?;
+    let mut runtime = vec!["up", "--detach", "--quiet-pull", "--no-deps"];
+    if use_external {
+        // The runtime reads the key at startup, even if only the file contents changed.
+        runtime.push("--force-recreate");
+    }
+    runtime.push("matara-docker");
+    compose.run(&runtime)?;
     println!("Matara runs at {url}");
     say("Next: `matara floor load` to load a Floor, then `matara wo create`.");
     Ok(())
 }
 
-/// Every image of Matara's own must exist already; names the ones that do not, and how they are made.
-fn missing_images(i: &Images) -> Result<(), String> {
-    let wanted = [
-        &i.engine_image,
-        &i.walgit_image,
-        &i.docker_image,
-        &i.floor_services_image,
-        &i.runner_image,
-    ];
-    let mut missing = Vec::new();
-    for image in wanted {
-        if !docker::image_present(image)? {
-            missing.push(image.as_str());
-        }
+fn external_proxy(args: &[String]) -> Result<(String, String), String> {
+    let invalid = || {
+        "--model-proxy URL must be an HTTP or HTTPS base URL with no credentials, query or fragment"
+            .to_owned()
+    };
+    let address = reqwest::Url::parse(&args[0]).map_err(|_| invalid())?;
+    if !matches!(address.scheme(), "http" | "https")
+        || address.host().is_none()
+        || !address.username().is_empty()
+        || address.password().is_some()
+        || address.query().is_some()
+        || address.fragment().is_some()
+        || address.as_str().contains('$')
+    {
+        return Err(invalid());
     }
-    if missing.is_empty() {
-        return Ok(());
+    let path = Path::new(&args[1]);
+    let key = fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let key = key.trim();
+    if key.is_empty() || key.chars().any(char::is_whitespace) || key.chars().any(char::is_control) {
+        return Err(format!(
+            "{}: expected a single model proxy key",
+            path.display()
+        ));
     }
-    Err(format!(
-        "these images are not on this machine: {}\nMatara's images are not published yet, so they are built from the source of its components with scripts/build-local-images.sh (in the matara-cli repository), or named with --engine-image, --floor-services-image, --runner-image, --walgit-image and --docker-image",
-        missing.join(", ")
-    ))
+    Ok((address.to_string(), key.to_owned()))
 }
 
-/// A folder that exists must be empty or ours, as its settings file shows: nothing else is written into it.
+/// A new stack folder may already contain the user-owned engine settings file.
 fn check_dir(dir: &Path) -> Result<(), String> {
     let fail = |e: std::io::Error| format!("{}: {e}", dir.display());
-    if dir.exists()
-        && !dir.join(settings::FILE).exists()
-        && dir.read_dir().map_err(fail)?.next().is_some()
-    {
-        return Err(format!(
-            "{} is not empty and was not made by `matara docker up`: give an empty or new folder with --dir",
-            dir.display()
-        ));
+    if dir.exists() && !dir.join(settings::FILE).exists() {
+        for entry in dir.read_dir().map_err(fail)? {
+            let entry = entry.map_err(fail)?;
+            if entry.file_name() != ENGINE_ENV_FILE || !entry.path().is_file() {
+                return Err(format!(
+                    "{} is not empty and was not made by `matara docker up`: give a new folder or one containing only {ENGINE_ENV_FILE} with --dir",
+                    dir.display()
+                ));
+            }
+        }
     }
     Ok(())
 }
 
-/// The engine's port and the proxy's must be free, unless this install's own containers hold them.
-fn check_ports(dir: &Path, compose: &Compose, a: &UpArgs) -> Result<(), String> {
-    let before = Settings::load(dir)?;
-    let running = if dir.join(settings::FILE).exists() {
+/// Published ports must be free, unless this install's own containers hold them.
+fn check_ports(
+    dir: &Path,
+    before: &Settings,
+    compose: &Compose,
+    engine_port: u16,
+    proxy_port: u16,
+    use_external: bool,
+) -> Result<(), String> {
+    let running = if dir.join("compose.yaml").exists() {
         compose.services()?
     } else {
         Vec::new()
     };
     for (port, key, service, flag) in [
-        (a.port, "MATARA_PORT", "matara", "--port"),
-        (a.proxy_port, "PROXY_PORT", "model-proxy", "--proxy-port"),
+        (engine_port, "MATARA_PORT", "engine", "--port"),
+        (proxy_port, "PROXY_PORT", "model-proxy", "--proxy-port"),
     ] {
+        if use_external && service == "model-proxy" {
+            continue;
+        }
         let ours = before.get(key) == Some(&port.to_string())
             && running
                 .iter()
                 .any(|(s, state, _)| s == service && state == "running");
-        if !ours && !docker::port_free(port) {
+        if !ours && !docker::port_free("127.0.0.1", port) {
             return Err(format!(
                 "port {port} is already in use on this machine: choose another with {flag}"
             ));
@@ -257,69 +294,67 @@ fn check_ports(dir: &Path, compose: &Compose, a: &UpArgs) -> Result<(), String> 
     Ok(())
 }
 
-/// Writes the compose file, its config files and the secrets matara-docker reads; returns Matara's address.
-fn write_files(dir: &Path, a: &UpArgs) -> Result<String, String> {
+fn write_files(dir: &Path, a: &UpArgs, port: u16, s: &mut Settings) -> Result<(), String> {
     config::create_private_dir(dir)?;
     config::create_private_dir(&dir.join("config"))?;
     config::create_private_dir(&dir.join("secrets"))?;
-    let mut s = Settings::load(dir)?;
-    s.set("MATARA_PORT", a.port.to_string());
+    s.set("PHX_HOST", "localhost");
+    s.set("MATARA_PORT", port.to_string());
     s.set("PROXY_PORT", a.proxy_port.to_string());
     s.set("PROJECT", a.at.project()?);
     for (key, image) in [
         ("IMAGE_ENGINE", &a.images.engine_image),
-        ("IMAGE_FLOOR_SERVICES", &a.images.floor_services_image),
         ("IMAGE_RUNNER", &a.images.runner_image),
-        ("IMAGE_WALGIT", &a.images.walgit_image),
         ("IMAGE_DOCKER", &a.images.docker_image),
     ] {
         s.set(key, image.as_str());
     }
-    for key in [
-        "POSTGRES_PASSWORD",
-        "MATARA_SECRET_KEY",
-        "BOOTSTRAP_PASSWORD",
-        "STORAGE_SECRET",
-        "WALGIT_TOKEN",
-    ] {
-        s.secret(key);
-    }
+    s.secret("POSTGRES_PASSWORD");
+    s.secret("SECRET_KEY_BASE");
     // Names this install to matara-docker, so two installs never touch each other's containers.
     if s.get("INSTANCE").is_none() {
         let id = s.secret("INSTANCE_SEED");
         s.set("INSTANCE", format!("stack-{}", &id[..12]));
     }
-    // One key for every runner of this install, and one for the proxy's management API.
-    let proxy_key = format!("cpk-{}", s.secret("PROXY_KEY"));
-    let management_key = s.secret("PROXY_MANAGEMENT_KEY");
+    let (proxy_service, proxy_volume, proxy_key_file, proxy_url) =
+        if let Some(address) = s.get(EXTERNAL_PROXY_URL) {
+            ("", "", EXTERNAL_PROXY_KEY_FILE, address)
+        } else {
+            // One key for every runner of this install, and one for the proxy's management API.
+            let proxy_key = format!("cpk-{}", s.secret("PROXY_KEY"));
+            let management_key = s.secret("PROXY_MANAGEMENT_KEY");
+            let cliproxy = CLIPROXY_YAML
+                .replace("{{PROXY_KEY}}", &proxy_key)
+                .replace("{{MANAGEMENT_KEY}}", &management_key);
+            write_file(&dir.join("config/cliproxy.yaml"), &cliproxy, 0o644)?;
+            write_file(&dir.join("secrets/proxy-key"), &proxy_key, 0o600)?;
+            (
+                COMPOSE_PROXY,
+                "  proxy-data:\n",
+                "proxy-key",
+                "http://model-proxy:8317",
+            )
+        };
     s.save(dir)?;
-
-    // The containers read these two as another user than yours, from a folder only you can enter.
-    write_file(&dir.join("compose.yaml"), COMPOSE, 0o644)?;
-    write_file(&dir.join("config/walgit.toml"), WALGIT_TOML, 0o644)?;
-    let cliproxy = CLIPROXY_YAML
-        .replace("{{PROXY_KEY}}", &proxy_key)
-        .replace("{{MANAGEMENT_KEY}}", &management_key);
-    write_file(&dir.join("config/cliproxy.yaml"), &cliproxy, 0o644)?;
-    // For matara-docker, which passes them on to the containers it starts.
-    write_file(
-        &dir.join("secrets/walgit-token"),
-        &s.secret("WALGIT_TOKEN"),
-        0o600,
-    )?;
-    write_file(&dir.join("secrets/proxy-key"), &proxy_key, 0o600)?;
-    Ok(format!("http://localhost:{}", a.port))
+    let compose = COMPOSE
+        .replace("{{PROXY_SERVICE}}", proxy_service)
+        .replace("{{PROXY_VOLUME}}", proxy_volume)
+        .replace("{{PROXY_KEY_FILE}}", proxy_key_file)
+        .replace("{{PROXY_URL}}", &proxy_url.replace('\'', "''"));
+    write_file(&dir.join("compose.yaml"), &compose, 0o644)
 }
 
 fn wait_until_ready(url: &str, compose: &Compose) -> Result<(), String> {
     let http = reqwest::blocking::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(3))
         .build()
         .map_err(|e| e.to_string())?;
     let started = Instant::now();
     while started.elapsed() < Duration::from_secs(180) {
         if http
-            .get(format!("{url}/readyz"))
+            .get(format!("{url}/favicon.ico"))
             .send()
             .is_ok_and(|r| r.status().is_success())
         {
@@ -328,33 +363,7 @@ fn wait_until_ready(url: &str, compose: &Compose) -> Result<(), String> {
         std::thread::sleep(Duration::from_secs(1));
     }
     Err(format!(
-        "Matara did not answer at {url} within 3 minutes; see why with: docker compose --project-name {} logs matara",
-        compose.project
-    ))
-}
-
-/// Waits until `service` reports healthy (or runs, when it has no health check).
-fn wait_until_healthy(compose: &Compose, service: &str) -> Result<(), String> {
-    let started = Instant::now();
-    while started.elapsed() < Duration::from_secs(120) {
-        let rows = compose.services()?;
-        match rows.iter().find(|(s, _, _)| s == service) {
-            Some((_, state, health))
-                if state == "running" && (health.is_empty() || health == "healthy") =>
-            {
-                return Ok(());
-            }
-            Some((_, state, _)) if state.starts_with("exited") => {
-                return Err(format!(
-                    "{service} stopped; see why with: docker compose --project-name {} logs {service}",
-                    compose.project
-                ));
-            }
-            _ => std::thread::sleep(Duration::from_secs(1)),
-        }
-    }
-    Err(format!(
-        "{service} is not healthy after 2 minutes; see: docker compose --project-name {} logs {service}",
+        "Matara did not answer at {url} within 3 minutes. Check the engine logs for Compose project {}.",
         compose.project
     ))
 }
@@ -372,17 +381,26 @@ fn down(a: &DownArgs) -> Result<(), String> {
         return Err("nothing was stopped or deleted".to_owned());
     }
     let compose = a.at.compose()?;
-    // matara-docker would start again what is removed: stop it first. Its floor-services and runner containers
-    // are listed under the project, so `--remove-orphans` removes them and lets the network go; volumes stay.
-    compose.run(&["--profile", "supervisor", "stop", "matara-docker"])?;
+    // Stop reconciliation before Compose removes the dynamically created runners.
+    compose.run(&["--profile", "runtime", "stop", "matara-docker"])?;
     let instance = Settings::load(&dir)?.get("INSTANCE").map(str::to_owned);
     let mut args = vec!["--profile", "*", "down", "--remove-orphans"];
     if a.remove_data {
         args.push("--volumes");
     }
     compose.run(&args)?;
-    if let (true, Some(i)) = (a.remove_data, &instance) {
-        docker::remove_runner_volumes(i)?;
+    if a.remove_data {
+        if let Some(instance) = &instance {
+            docker::remove_runner_volumes(instance)?;
+        }
+        for file in [bootstrap::OWNER_PASSWORD, bootstrap::RUNTIME_TOKEN] {
+            let path = dir.join(file);
+            match fs::remove_file(&path) {
+                Ok(()) => {}
+                Err(e) if e.kind() == ErrorKind::NotFound => {}
+                Err(e) => return Err(format!("{}: {e}", path.display())),
+            }
+        }
     }
     say(if a.remove_data {
         "Stopped, and the data is deleted."
@@ -397,7 +415,7 @@ fn confirm() -> Result<bool, String> {
         return Err("--remove-data deletes everything Matara keeps on this machine: add --yes to confirm it without a terminal".to_owned());
     }
     eprint!(
-        "This deletes the database, the files, the git storage and the model proxy's sign-ins. Type yes to go on: "
+        "This deletes the database, engine data, runner volumes and model proxy sign-ins. Type yes to go on: "
     );
     std::io::stderr().flush().ok();
     let mut line = String::new();
@@ -412,7 +430,7 @@ fn status(at: &Where) -> Result<(), String> {
     let dir = &at.path()?;
     let compose = at.compose()?;
     let s = Settings::load(dir)?;
-    let Some(port) = s.get("MATARA_PORT") else {
+    let (Some(_), Some(port)) = (s.get("PHX_HOST"), s.get("MATARA_PORT")) else {
         return Err(format!(
             "no Matara was set up by `matara docker up` in {}: run `matara docker up`",
             dir.display()
@@ -433,6 +451,10 @@ fn status(at: &Where) -> Result<(), String> {
         println!("{service:<width$}  {state}{health}");
     }
     println!("Address: http://localhost:{port}");
-    login::print_signins(dir);
+    if let Some(address) = s.get(EXTERNAL_PROXY_URL) {
+        println!("External model proxy: {address}");
+    } else {
+        login::print_signins(dir, &s);
+    }
     Ok(())
 }

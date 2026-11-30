@@ -16,9 +16,10 @@ mod term;
 mod watch;
 mod work_order;
 
-use std::{process::ExitCode, sync::Arc};
+use std::process::ExitCode;
 
 use clap::{CommandFactory, FromArgMatches, parser::ValueSource};
+use serde_json::{Value, json};
 
 use cli::{Cli, Command, Connection, FloorCommand, WorkOrderCommand};
 
@@ -74,7 +75,6 @@ fn main() -> ExitCode {
             Command::WorkOrder { command } => command,
             Command::Docker { .. } | Command::Use { .. } => unreachable!("run above"),
         };
-        let client = Arc::new(client);
         match command {
             WorkOrderCommand::Create(args) => {
                 let src = work_order::load(&args.work_order)?;
@@ -83,7 +83,53 @@ fn main() -> ExitCode {
             }
             WorkOrderCommand::Show(a) => show::show(&client, a, output),
             WorkOrderCommand::List(a) => show::list(&client, a, output),
-            WorkOrderCommand::Resume(args) => watch::run(client, &args.work_order_id),
+            WorkOrderCommand::Resume(args) => watch::run(&client, &args.work_order_id, true),
+            WorkOrderCommand::Answer(a) => {
+                let answer = text_or_file(&a.text, a.file.as_deref(), "--file")?
+                    .expect("clap requires --text or --file");
+                work_order::answer_question(&client, &a.question_id, &answer)
+                    .map_err(|e| e.to_string())?;
+                print_action_result(
+                    output,
+                    json!({"question_id": a.question_id, "answered": true}),
+                    format!("Answered Question {}.", term::printable(&a.question_id)),
+                );
+                Ok(())
+            }
+            WorkOrderCommand::Retry(a) => {
+                let body = match &a.reason {
+                    Some(reason) => json!({"reason": reason}),
+                    None => json!({}),
+                };
+                let item = work_order::item_action(&client, &a.item_id, "retry", &body)
+                    .map_err(|e| e.to_string())?;
+                print_action_result(
+                    output,
+                    item,
+                    format!("Retried Work Item {}.", term::printable(&a.item_id)),
+                );
+                Ok(())
+            }
+            WorkOrderCommand::Budget(a) => {
+                let delta = money::dollars_to_nano(&a.add)?;
+                let item_id = work_order::order_or_item_id(&client, &a.id)?;
+                let item = work_order::item_action(
+                    &client,
+                    &item_id,
+                    "change_budget",
+                    &json!({"delta_nano": delta}),
+                )
+                .map_err(|e| e.to_string())?;
+                print_action_result(
+                    output,
+                    item,
+                    format!(
+                        "Updated budget for Work Item {}.",
+                        term::printable(&item_id)
+                    ),
+                );
+                Ok(())
+            }
             WorkOrderCommand::Download(a) => review::download(
                 &client,
                 &a.work_order_id,
@@ -92,77 +138,68 @@ fn main() -> ExitCode {
                 a.force,
                 cli.output,
             ),
-            WorkOrderCommand::Accept(a) => review::decide(
+            WorkOrderCommand::Accept(a) => review::act(
                 &client,
                 &a.work_order_id,
-                None,
+                "accept",
+                serde_json::json!({}),
                 a.yes,
-                a.idempotency_key.as_deref(),
                 cli.output,
             ),
             WorkOrderCommand::Reject(a) => {
-                let reason = match (&a.reason, &a.reason_file) {
-                    (Some(r), _) => r.clone(),
-                    (None, Some(f)) => std::fs::read_to_string(f)
-                        .map_err(|e| format!("--reason-file {}: {e}", f.display()))?,
-                    (None, None) => unreachable!("clap requires one"),
-                };
-                if reason.trim().is_empty() {
-                    return Err(
-                        "the reason is empty: say what to change with --reason or --reason-file"
-                            .to_owned(),
-                    );
-                }
-                review::decide(
+                let reason = text_or_file(&a.reason, a.reason_file.as_deref(), "--reason-file")?;
+                review::act(
                     &client,
                     &a.work_order_id,
-                    Some(&reason),
+                    "reject",
+                    serde_json::json!({"reason": reason}),
                     a.yes,
-                    a.idempotency_key.as_deref(),
                     cli.output,
                 )
             }
             WorkOrderCommand::Amend(a) => {
-                let read = |flag: &str, f: &std::path::Path| {
-                    std::fs::read_to_string(f).map_err(|e| format!("{flag} {}: {e}", f.display()))
-                };
-                let reply = match (&a.reply, &a.reply_file) {
-                    (Some(r), _) => r.clone(),
-                    (None, Some(f)) => read("--reply-file", f)?,
-                    (None, None) => unreachable!("clap requires one"),
-                };
-                if reply.trim().is_empty() {
-                    return Err(
-                        "the reply is empty: answer the Floor's reasons with --reply or --reply-file"
-                            .to_owned(),
-                    );
+                let reply = text_or_file(&a.reply, a.reply_file.as_deref(), "--reply-file")?;
+                let request = text_or_file(&None, a.request_file.as_deref(), "--request-file")?;
+                let mut body = serde_json::json!({"reply": reply});
+                if let Some(title) = &a.title {
+                    body["title"] = serde_json::json!(title);
                 }
-                let request = match &a.request_file {
-                    Some(f) => Some(read("--request-file", f)?),
-                    None => None,
-                };
-                if request.as_deref().is_some_and(|r| r.trim().is_empty()) {
-                    return Err("--request-file: the file is empty".to_owned());
+                if let Some(request) = request {
+                    body["request"] = serde_json::json!(request);
                 }
-                if a.title.as_deref().is_some_and(|t| t.trim().is_empty()) {
-                    return Err("--title is empty".to_owned());
-                }
-                review::amend(
-                    &client,
-                    &review::Amendment {
-                        id: &a.work_order_id,
-                        reply: &reply,
-                        title: a.title.as_deref(),
-                        request: request.as_deref(),
-                    },
-                    a.yes,
-                    a.idempotency_key.as_deref(),
-                    cli.output,
-                )
+                review::act(&client, &a.work_order_id, "amend", body, a.yes, cli.output)
+            }
+            WorkOrderCommand::Cancel(a) => {
+                let reason = text_or_file(&a.reason, a.reason_file.as_deref(), "--reason-file")?;
+                let body = reason.map_or_else(
+                    || serde_json::json!({}),
+                    |r| serde_json::json!({"reason": r}),
+                );
+                review::act(&client, &a.work_order_id, "cancel", body, a.yes, cli.output)
             }
         }
     });
     report(result)
+}
+
+fn print_action_result(output: cli::Output, data: Value, message: String) {
+    match output {
+        cli::Output::Json => println!("{data}"),
+        cli::Output::Text => println!("{message}"),
+    }
+}
+
+fn text_or_file(
+    value: &Option<String>,
+    file: Option<&std::path::Path>,
+    flag: &str,
+) -> Result<Option<String>, String> {
+    match file {
+        Some(file) => std::fs::read_to_string(file)
+            .map(Some)
+            .map_err(|e| format!("{flag} {}: {e}", file.display())),
+        None => Ok(value.clone()),
+    }
 }
 
 /// `matara use <url>`: the address the other commands talk to when none is given.
@@ -190,7 +227,13 @@ fn connect(c: &Connection, token_from_env: bool) -> Result<api::Client, String> 
     let url = c.url.as_deref().or(saved.current.as_deref()).ok_or(
         "no Matara address: pass --url, e.g. --url https://matara.example.com, or set MATARA_URL",
     )?;
-    let base = api::rest_base(url).map_err(|e| format!("--url or MATARA_URL: {e}"))?;
+    let key = config::target_key(url);
+    let base = if saved.docker.as_deref() == Some(key.as_str()) && key.starts_with("http://") {
+        // Older stacks may still have their former HTTP address saved here.
+        format!("{key}/rest/v1")
+    } else {
+        api::rest_base(url).map_err(|e| format!("--url or MATARA_URL: {e}"))?
+    };
     let token = match (&c.token, &c.token_file) {
         (Some(_), Some(_)) if !token_from_env => {
             return Err("give the token once: --token or --token-file, not both".to_owned());

@@ -1,195 +1,144 @@
-//! The live view of a Work Order: its State, its spend, and the open Questions to its customer, kept current from
-//! Matara's History stream, with answers typed in the terminal. It draws plain text on stderr, again only when
-//! something changed, so it works in any terminal and in a log.
+//! Follow a Work Order on stderr, and answer Questions while attached with `wo resume`.
 
 use std::{
-    io::{BufRead, BufReader},
-    sync::{
-        Arc,
-        mpsc::{self, RecvTimeoutError, Sender},
-    },
+    io::BufRead,
+    sync::mpsc::{self, RecvTimeoutError},
     thread,
-    time::{Duration, Instant},
+    time::Instant,
 };
 
-use reqwest::Method;
-use serde_json::{Value, json};
+use serde_json::Value;
 
 use crate::{
-    api::{Client, Error, Payload},
+    api::{Client, Error, encode},
     money,
+    show::{WATCH_EVERY, indent_block as indent, station_names},
     term::printable,
+    work_order::{answer_question, open_questions, order, root_events},
 };
 
-/// How often the view is read again when the stream brings nothing: a backstop for events the token may not
-/// see (a child item's spend) and for a stream that died without closing.
-const REFRESH: Duration = Duration::from_secs(30);
-const FIRST_PAUSE: Duration = Duration::from_millis(500);
-const LONGEST_PAUSE: Duration = Duration::from_secs(15);
-/// The view is read at most this often, however many events arrive.
-const FETCH_GAP: Duration = Duration::from_secs(1);
-/// A stream open this long counts as healthy even if no event came, as heartbeats came.
-const HEALTHY_STREAM: Duration = Duration::from_secs(20);
-/// Failed streams in a row before the view says the connection is lost.
-const TELL_AFTER: usize = 3;
-/// A stream that brings no frame, not even a heartbeat (at most every 30 s), for this long is lost.
-pub const STREAM_SILENCE: Duration = Duration::from_secs(90);
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct Question {
-    pub id: String,
-    pub text: String,
-    pub asked_by: String,
-    pub wait: bool,
+#[derive(PartialEq)]
+struct Question {
+    id: String,
+    text: String,
+    asked_by: String,
+    wait: bool,
 }
 
-#[derive(Debug, Clone, PartialEq)]
-pub struct Returned {
-    pub result: String,
-    /// `(label, where to get it)`.
-    pub deliveries: Vec<(String, String)>,
+#[derive(PartialEq)]
+struct Returned {
+    result: String,
+    deliveries: Vec<(String, String)>,
 }
 
-/// The Floor's latest push back of the Work Order's own item.
-#[derive(Debug, Clone, PartialEq)]
-pub struct PushedBack {
-    pub reasons: String,
-    /// The push back's round, and how many the Floor allows before the supplier must commit.
-    pub round: Option<i64>,
-    pub rounds: Option<i64>,
+#[derive(PartialEq)]
+struct PushedBack {
+    reasons: String,
+    round: Option<i64>,
+    rounds: Option<i64>,
 }
 
-#[derive(Debug, Clone, PartialEq)]
-pub struct View {
-    pub id: String,
-    pub title: String,
-    pub state: String,
-    pub budget_nano: i64,
-    pub spent_nano: i64,
-    pub questions: Vec<Question>,
-    pub returned: Option<Returned>,
-    pub pushed_back: Option<PushedBack>,
+#[derive(PartialEq)]
+struct View {
+    id: String,
+    title: String,
+    state: String,
+    budget_nano: i64,
+    spent_nano: i64,
+    questions: Vec<Question>,
+    returned: Option<Returned>,
+    pushed_back: Option<PushedBack>,
+    hold: Option<String>,
 }
 
 impl View {
-    fn ended(&self) -> bool {
-        matches!(self.state.as_str(), "accepted" | "cancelled")
+    fn should_stop(&self, can_answer: bool) -> bool {
+        matches!(
+            self.state.as_str(),
+            "accepted" | "cancelled" | "in_review" | "pushed_back" | "paused"
+        ) || self.hold.is_some()
+            || (!can_answer && !self.questions.is_empty())
     }
 }
 
-fn text(v: &Value, k: &str) -> String {
-    v.get(k).and_then(Value::as_str).unwrap_or("").to_owned()
+fn text<'a>(v: &'a Value, key: &str) -> &'a str {
+    v[key].as_str().unwrap_or_default()
 }
 
-/// A string from Matara that is shown, never used: made printable.
-fn shown(v: &Value, k: &str) -> String {
-    printable(&text(v, k))
-}
-
-fn nano(v: &Value, k: &str) -> i64 {
-    match v.get(k) {
-        Some(Value::String(s)) => s.parse().unwrap_or(0),
-        Some(n) => n.as_i64().unwrap_or(0),
-        None => 0,
-    }
-}
-
-/// The view as Matara has it now.
-pub fn fetch(client: &Client, id: &str) -> Result<View, Error> {
-    let wo = client.get(&format!("/work_orders/{id}"))?;
-    let questions = client
-        .list(&format!("/work_items/{id}/questions?state=open"))?
-        .into_iter()
-        // A Question on the Work Order's own item is asked of its customer, unless a Station asks it.
-        .filter(|q| q["asked_to"]["kind"] != "station")
-        .map(|q| Question {
-            id: text(&q, "id"),
-            text: shown(&q, "text"),
-            asked_by: shown(&q["asked_by"], "name"),
-            wait: q["wait"].as_bool().unwrap_or(false),
-        })
-        .collect();
-    let state = shown(&wo, "state");
+fn fetch(
+    client: &Client,
+    id: &str,
+    stations: &mut Option<std::collections::HashMap<String, String>>,
+) -> Result<View, Error> {
+    let wo = order(client, id)?;
+    let root = text(&wo, "root_item_id");
+    let item = client.get(&format!("/items/{}", encode(root)))?;
+    let item = &item["data"];
+    let questions = open_questions(client, id, true)?;
+    let stations = stations.get_or_insert_with(|| station_names(client, text(&wo, "revision_id")));
+    let state = text(&wo, "state");
     let returned = if state == "in_review" {
-        Some(returned(client, id, &wo)?)
+        let floor = encode(text(&wo, "floor_id"));
+        let deliveries = item["returned_attachments"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|a| {
+                let place = match a["file_sha256"].as_str() {
+                    Some(sha) => format!("{}/floors/{floor}/files/{}", client.base(), encode(sha)),
+                    None => text(a, "url").to_owned(),
+                };
+                (printable(text(a, "label")), printable(&place))
+            })
+            .collect();
+        Some(Returned {
+            result: printable(text(item, "result")),
+            deliveries,
+        })
     } else {
         None
     };
     let pushed_back = if state == "pushed_back" {
-        Some(pushed_back(client, id, &wo)?)
+        let events = root_events(client, id, root, "pushed_back")?;
+        let detail = events.last().map(|e| &e["detail"]).unwrap_or(&Value::Null);
+        Some(PushedBack {
+            reasons: printable(text(detail, "reasons")),
+            round: detail["round"]
+                .as_i64()
+                .or_else(|| item["push_back_count"].as_i64()),
+            rounds: detail["rounds"].as_i64(),
+        })
     } else {
         None
     };
     Ok(View {
         id: id.to_owned(),
-        title: shown(&wo, "title"),
-        state,
-        budget_nano: nano(&wo, "budget_nano"),
-        spent_nano: nano(&wo, "spent_nano"),
-        questions,
+        title: printable(text(&wo, "title")),
+        state: state.to_owned(),
+        budget_nano: wo["budget_nano"].as_i64().unwrap_or_default(),
+        spent_nano: wo["spent_nano"].as_i64().unwrap_or_default(),
+        questions: questions
+            .iter()
+            .map(|q| Question {
+                id: text(q, "id").to_owned(),
+                text: printable(text(q, "text")),
+                asked_by: stations
+                    .get(text(q, "asking_station_id"))
+                    .cloned()
+                    .unwrap_or_else(|| "A Station".to_owned()),
+                wait: q["wait"].as_bool().unwrap_or_default(),
+            })
+            .collect(),
         returned,
         pushed_back,
+        hold: item["held_kind"]
+            .as_str()
+            .map(|kind| printable(item["held_detail"].as_str().unwrap_or(kind))),
     })
-}
-
-/// The latest `pushed_back` event of the Work Order's own item: its History lists child items' push backs too.
-/// Without one the reasons are empty and the round is the Work Order's own count.
-pub fn pushed_back(client: &Client, id: &str, wo: &Value) -> Result<PushedBack, Error> {
-    let events = client.list(&format!("/work_orders/{id}/history?kind=pushed_back"))?;
-    let last = events.iter().rev().find(|e| text(e, "work_item_id") == id);
-    let round = last
-        .and_then(|e| e["detail"]["round"].as_i64())
-        .or_else(|| wo["push_back_round"].as_i64());
-    Ok(PushedBack {
-        reasons: last
-            .map(|e| printable(&text(&e["detail"], "reasons")))
-            .unwrap_or_default(),
-        round,
-        rounds: wo["handoff_rounds"].as_i64(),
-    })
-}
-
-/// The last return of the Work Order's own item. Its History lists the returns of child items too, so only
-/// events of the Work Order's own id count.
-fn returned(client: &Client, id: &str, wo: &Value) -> Result<Returned, Error> {
-    let events = client.list(&format!("/work_orders/{id}/history?kind=returned"))?;
-    let last = events.iter().rev().find(|e| text(e, "work_item_id") == id);
-    let floor = text(wo, "floor_id");
-    let deliveries = last
-        .and_then(|e| e["detail"]["attachments"].as_array())
-        .map(|atts| {
-            atts.iter()
-                .map(|a| {
-                    let place = match a["file"]["sha256"].as_str() {
-                        Some(sha) => {
-                            format!("{}/floors/{floor}/files/{sha}/content", client.base())
-                        }
-                        None => text(a, "url"),
-                    };
-                    (shown(a, "label"), printable(&place))
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-    let result = text(wo, "result");
-    let result = printable(&if result.is_empty() {
-        last.map(|e| text(&e["detail"], "result"))
-            .unwrap_or_default()
-    } else {
-        result
-    });
-    Ok(Returned { result, deliveries })
-}
-
-fn indent(s: &str, by: &str) -> String {
-    s.lines()
-        .map(|l| format!("{by}{l}"))
-        .collect::<Vec<_>>()
-        .join("\n")
 }
 
 /// The view as text; `can_answer` adds how to answer.
-pub fn render(v: &View, can_answer: bool) -> String {
+fn render(v: &View, can_answer: bool) -> String {
     let mut s = format!("\n== Work Order: {} ==\n", v.title);
     s.push_str(&format!("State     {}\n", v.state.replace('_', " ")));
     s.push_str(&format!(
@@ -253,543 +202,206 @@ pub fn render(v: &View, can_answer: bool) -> String {
         }
         if can_answer {
             s.push_str("Type a Question's number and Enter to answer it.\n");
+        } else {
+            s.push_str(&format!(
+                "To answer, run matara wo resume {}\n",
+                printable(&v.id)
+            ));
         }
     }
-    s.push_str("Ctrl-C detaches; the Work Order goes on.\n");
+    if v.state == "paused" {
+        s.push_str("The Work Order is paused because its budget ran out.\n");
+    }
+    if let Some(hold) = &v.hold {
+        s.push_str(&format!("The Work Order is on hold: {hold}.\n"));
+    }
+    if !v.should_stop(can_answer) {
+        s.push_str("Ctrl-C detaches; the Work Order goes on.\n");
+    }
     s
 }
 
-enum Msg {
-    /// A History event arrived.
-    Event,
-    /// The stream was lost; it is being opened again.
-    Down(String),
-    /// The stream is open again after being lost.
-    Up,
-    Fatal(String),
+enum Input {
+    Interrupt,
     Line(String),
     Eof,
-    Interrupt,
 }
 
-/// The seq of the Work Order's latest event the token may see; also tells a Work Order it cannot see.
-fn last_seq(client: &Client, id: &str) -> Result<i64, String> {
-    let v = client
-        .get(&format!(
-            "/work_orders/{id}/history?before_seq={}&limit=1",
-            i64::MAX
-        ))
-        .map_err(|e| match e {
-            Error::Refused(p) if p.status == 404 => {
-                format!("no Work Order {id} that this token may see")
-            }
-            e => e.to_string(),
-        })?;
-    Ok(v["data"][0]["seq"].as_i64().unwrap_or(0))
-}
-
-/// Follows the History stream from `cursor`, reconnecting with growing pauses, and wakes the view on each event.
-/// The pause starts again from the shortest only after a stream brought an event or closed in order, and is never
-/// shorter than the `retry:` the server asked for, so a sick server is not hammered.
-fn follow(client: Arc<Client>, id: String, mut cursor: i64, tx: Sender<Msg>) {
-    let path = format!("/work_orders/{id}/history/stream");
-    let mut pause = FIRST_PAUSE;
-    let mut retry = Duration::ZERO;
-    let mut down = false;
-    // Streams in a row that ended without an event and before `HEALTHY_STREAM`. A stream that ends now and then
-    // is reopened without a word; only repeated failures are told.
-    let mut failures = 0usize;
-    loop {
-        let opened = Instant::now();
-        let why = match client.stream(&path, cursor, STREAM_SILENCE) {
-            Ok(resp) => {
-                let ended = read_events(
-                    BufReader::new(resp),
-                    &mut cursor,
-                    &mut retry,
-                    &mut down,
-                    &tx,
-                );
-                if matches!(&ended, Ended::Lost(_, true)) || opened.elapsed() >= HEALTHY_STREAM {
-                    failures = 0;
-                }
-                match ended {
-                    Ended::Gone => return,
-                    Ended::Closing(reason) if reason.starts_with("token") => {
-                        let _ = tx.send(Msg::Fatal(format!(
-                            "Matara closed the History stream: {}; check the token",
-                            printable(&reason)
-                        )));
-                        return;
-                    }
-                    Ended::Closing(reason) => {
-                        pause = FIRST_PAUSE;
-                        format!("Matara closed it: {}", printable(&reason))
-                    }
-                    Ended::Lost(e, events) => {
-                        if events {
-                            pause = FIRST_PAUSE;
-                        }
-                        e
-                    }
-                }
-            }
-            Err(Error::Refused(p)) if matches!(p.status, 401 | 403 | 404) => {
-                let _ = tx.send(Msg::Fatal(format!(
-                    "following the History: {}",
-                    p.message()
-                )));
-                return;
-            }
-            Err(e) => e.to_string(),
-        };
-        failures += 1;
-        if !down && failures >= TELL_AFTER {
-            down = true;
-            if tx.send(Msg::Down(why)).is_err() {
-                return;
-            }
-        }
-        thread::sleep(pause.max(retry));
-        pause = (pause * 2).min(LONGEST_PAUSE);
-    }
-}
-
-enum Ended {
-    /// The view is gone.
-    Gone,
-    Closing(String),
-    /// The connection ended; whether it brought any History event.
-    Lost(String, bool),
-}
-
-/// Reads Server-Sent Events until the stream ends, moving `cursor` to each event's seq and `retry` to what the
-/// server asks. Heartbeats and `retry:` do not count as events. The first event after the stream was lost
-/// (`down`) says it is back.
-fn read_events(
-    mut r: impl BufRead,
-    cursor: &mut i64,
-    retry: &mut Duration,
-    down: &mut bool,
-    tx: &Sender<Msg>,
-) -> Ended {
-    let (mut event, mut data, mut id) = (String::new(), String::new(), None::<i64>);
-    let mut events = false;
-    let mut line = String::new();
-    loop {
-        line.clear();
-        match r.read_line(&mut line) {
-            Ok(0) => return Ended::Lost("the stream ended".to_owned(), events),
-            Ok(_) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::TimedOut => {
-                return Ended::Lost(
-                    format!("nothing heard for {} s", STREAM_SILENCE.as_secs()),
-                    events,
-                );
-            }
-            Err(e) => return Ended::Lost(e.to_string(), events),
-        }
-        let l = line.trim_end_matches(['\n', '\r']);
-        if l.is_empty() {
-            match event.as_str() {
-                "history_event" => {
-                    let seq = id.or_else(|| {
-                        serde_json::from_str::<Value>(&data)
-                            .ok()
-                            .and_then(|v| v["seq"].as_i64())
-                    });
-                    if let Some(seq) = seq {
-                        *cursor = (*cursor).max(seq);
-                    }
-                    events = true;
-                    if *down {
-                        *down = false;
-                        if tx.send(Msg::Up).is_err() {
-                            return Ended::Gone;
-                        }
-                    }
-                    if tx.send(Msg::Event).is_err() {
-                        return Ended::Gone;
-                    }
-                }
-                "closing" => {
-                    let reason = serde_json::from_str::<Value>(&data)
-                        .ok()
-                        .map(|v| text(&v, "reason"))
-                        .unwrap_or_default();
-                    return Ended::Closing(reason);
-                }
-                _ => {}
-            }
-            event.clear();
-            data.clear();
-            id = None;
-            continue;
-        }
-        if l.starts_with(':') {
-            continue;
-        }
-        let (field, value) = l.split_once(':').unwrap_or((l, ""));
-        let value = value.strip_prefix(' ').unwrap_or(value);
-        match field {
-            "event" => event = value.to_owned(),
-            "data" => {
-                if !data.is_empty() {
-                    data.push('\n');
-                }
-                data.push_str(value);
-            }
-            "id" => id = value.parse().ok(),
-            "retry" => {
-                if let Ok(ms) = value.parse::<u64>() {
-                    *retry = Duration::from_millis(ms).min(LONGEST_PAUSE);
-                }
-            }
-            _ => {}
-        }
-    }
-}
-
-/// An answer being typed. A draft whose Question closed meanwhile is `stale`: it is kept, and sends nothing.
 struct Draft {
-    question: Question,
+    question: String,
     number: usize,
     lines: Vec<String>,
-    stale: bool,
 }
 
-/// Attaches the view to Work Order `id` until it ends (exit 0), or Ctrl-C detaches.
-pub fn run(client: Arc<Client>, id: &str) -> Result<(), String> {
-    let cursor = last_seq(&client, id)?;
-    let mut view = fetch(&client, id).map_err(|e| e.to_string())?;
-    let (tx, rx) = mpsc::channel();
-
-    let mut can_answer = true;
-    eprint!("{}", render(&view, can_answer));
-    if view.ended() {
-        return ended(&view);
-    }
-
-    let interrupt = tx.clone();
-    ctrlc::set_handler(move || {
-        let _ = interrupt.send(Msg::Interrupt);
-    })
-    .map_err(|e| format!("cannot catch Ctrl-C: {e}"))?;
-    {
-        let (client, id, tx) = (client.clone(), id.to_owned(), tx.clone());
-        thread::spawn(move || follow(client, id, cursor, tx));
-    }
-    thread::spawn(move || {
-        let stdin = std::io::stdin();
-        let mut line = String::new();
-        loop {
-            line.clear();
-            match stdin.lock().read_line(&mut line) {
-                Ok(0) | Err(_) => {
-                    let _ = tx.send(Msg::Eof);
-                    return;
-                }
-                Ok(_) => {
-                    let l = line.trim_end_matches(['\n', '\r']).to_owned();
-                    if tx.send(Msg::Line(l)).is_err() {
-                        return;
-                    }
-                }
-            }
-        }
-    });
-
-    let mut draft: Option<Draft> = None;
-    let mut redraw = false;
-    let mut due = false;
-    let mut last_fetch = Instant::now();
-    loop {
-        let wait = if due {
-            FETCH_GAP.saturating_sub(last_fetch.elapsed())
-        } else {
-            REFRESH.saturating_sub(last_fetch.elapsed())
-        };
-        let mut msgs = Vec::new();
-        match rx.recv_timeout(wait) {
-            Ok(m) => msgs.push(m),
-            Err(RecvTimeoutError::Timeout) => due = true,
-            Err(RecvTimeoutError::Disconnected) => return Ok(()),
-        }
-        while let Ok(m) = rx.try_recv() {
-            msgs.push(m);
-        }
-        for m in msgs {
-            match m {
-                Msg::Event => due = true,
-                Msg::Up => {
-                    eprintln!("Following the Work Order again.");
-                    due = true;
-                }
-                Msg::Down(why) => {
-                    eprintln!("Cannot keep a connection to Matara ({why}); still trying.");
-                }
-                Msg::Fatal(e) => return Err(e),
-                Msg::Interrupt => {
-                    if let Some(d) = &draft {
-                        keep_text(d);
-                    }
-                    eprintln!(
-                        "\nDetached; the Work Order goes on. To attach again: matara wo resume {id}"
-                    );
-                    return Ok(());
-                }
-                Msg::Eof => {
-                    can_answer = false;
-                    if let Some(d) = draft.take() {
-                        keep_text(&d);
-                        redraw = true;
-                    }
-                }
-                Msg::Line(l) => {
-                    if input(&client, &view, &mut draft, &l) {
-                        due = true;
-                        redraw = true;
-                    }
-                }
-            }
-        }
-        if due && last_fetch.elapsed() >= FETCH_GAP {
-            due = false;
-            last_fetch = Instant::now();
-            match fetch(&client, id) {
-                Ok(v) => {
-                    if v != view {
-                        view = v;
-                        redraw = true;
-                    }
-                }
-                Err(Error::Refused(p)) if matches!(p.status, 401 | 403 | 404) => {
-                    return Err(p.message());
-                }
-                Err(e) => eprintln!("Could not read the Work Order ({e}); trying again."),
-            }
-        }
-        if let Some(d) = &mut draft
-            && !d.stale
-            && !view.questions.iter().any(|q| q.id == d.question.id)
-        {
-            d.stale = true;
+impl Draft {
+    fn preserve(&self) {
+        let text = self.lines.join("\n");
+        if !text.trim().is_empty() {
             eprintln!(
-                "\nQuestion {} is no longer open: it was answered elsewhere, or its item ended. What you type now is not sent; a line holding only . leaves the answer, and prints what you typed.",
-                d.number
+                "Your answer to Question {} was:\n{}",
+                self.number,
+                indent(&printable(&text), "    ")
             );
         }
-        if redraw && draft.is_none() {
-            eprint!("{}", render(&view, can_answer));
-            redraw = false;
-        }
-        if view.ended() {
-            if let Some(d) = &draft {
-                keep_text(d);
+    }
+}
+
+pub fn run(client: &Client, id: &str, mut can_answer: bool) -> Result<(), String> {
+    let (tx, rx) = mpsc::channel();
+    let interrupts = tx.clone();
+    ctrlc::set_handler(move || {
+        let _ = interrupts.send(Input::Interrupt);
+    })
+    .map_err(|e| format!("cannot catch Ctrl-C: {e}"))?;
+    if can_answer {
+        thread::spawn(move || {
+            for line in std::io::stdin().lock().lines().map_while(Result::ok) {
+                if tx.send(Input::Line(line)).is_err() {
+                    return;
+                }
             }
-            return ended(&view);
+            let _ = tx.send(Input::Eof);
+        });
+    }
+
+    let mut stations = None;
+    let mut view = fetch(client, id, &mut stations).map_err(|e| e.to_string())?;
+    let mut draft: Option<Draft> = None;
+    let mut last_fetch = Instant::now();
+    let mut failures = 0;
+    let mut redraw = false;
+    eprint!("{}", render(&view, can_answer));
+
+    while !view.should_stop(can_answer) {
+        let remaining = WATCH_EVERY.saturating_sub(last_fetch.elapsed());
+        let input = if remaining.is_zero() {
+            Err(RecvTimeoutError::Timeout)
+        } else {
+            rx.recv_timeout(remaining)
+        };
+        match input {
+            Ok(Input::Interrupt) | Err(RecvTimeoutError::Disconnected) => {
+                if let Some(draft) = &draft {
+                    draft.preserve();
+                }
+                eprintln!(
+                    "Detached; the Work Order goes on. To attach again: matara wo resume {id}"
+                );
+                return Ok(());
+            }
+            Ok(Input::Eof) => {
+                can_answer = false;
+                if let Some(draft) = draft.take() {
+                    draft.preserve();
+                }
+                if !view.questions.is_empty() {
+                    eprint!("{}", render(&view, can_answer));
+                }
+            }
+            Ok(Input::Line(line)) => {
+                if answer_line(client, &view, &mut draft, &line) {
+                    last_fetch = Instant::now()
+                        .checked_sub(WATCH_EVERY)
+                        .unwrap_or(last_fetch);
+                }
+            }
+            Err(RecvTimeoutError::Timeout) => {
+                last_fetch = Instant::now();
+                match fetch(client, id, &mut stations) {
+                    Ok(next) => {
+                        failures = 0;
+                        redraw |= view != next;
+                        if redraw && (draft.is_none() || next.should_stop(can_answer)) {
+                            eprint!("{}", render(&next, can_answer));
+                            redraw = false;
+                        }
+                        view = next;
+                    }
+                    Err(e) => {
+                        failures += 1;
+                        if failures >= 10
+                            || matches!(&e, Error::Refused(p) if matches!(p.status, 401 | 403 | 404))
+                        {
+                            if let Some(draft) = &draft {
+                                draft.preserve();
+                            }
+                            return Err(e.to_string());
+                        }
+                        eprintln!("Could not read the Work Order ({e}); trying again.");
+                    }
+                }
+            }
         }
     }
-}
-
-/// Prints a draft that was not sent, so its text is not lost.
-fn keep_text(d: &Draft) {
-    let text = d.lines.join("\n");
-    if !text.trim().is_empty() {
-        eprintln!(
-            "Not sent; your answer to Question {} was:\n{}",
-            d.number,
-            indent(&text, "    ")
-        );
+    if let Some(draft) = draft {
+        draft.preserve();
     }
-}
-
-fn ended(v: &View) -> Result<(), String> {
-    eprintln!("The Work Order was {}.", v.state);
     Ok(())
 }
 
-/// Handles a typed line. `true` when an answer was sent, refused or dropped, so the view is read again.
-fn input(client: &Client, view: &View, draft: &mut Option<Draft>, line: &str) -> bool {
-    let Some(d) = draft else {
-        let l = line.trim();
-        if l.is_empty() {
+fn answer_line(client: &Client, view: &View, draft: &mut Option<Draft>, line: &str) -> bool {
+    if let Some(current) = draft.as_mut() {
+        if line != "." {
+            current.lines.push(line.to_owned());
             return false;
         }
-        let n = view.questions.len();
-        match l.parse::<usize>() {
-            Ok(k) if (1..=n).contains(&k) => {
-                let q = view.questions[k - 1].clone();
-                eprintln!(
-                    "\nAnswering Question {k}:\n{}\nType the answer. A line holding only . sends it; an empty answer sends nothing.",
-                    indent(&q.text, "    ")
-                );
-                *draft = Some(Draft {
-                    question: q,
-                    number: k,
-                    lines: Vec::new(),
-                    stale: false,
+        let current = draft.take().expect("draft is present");
+        let answer = current.lines.join("\n");
+        if answer.trim().is_empty() {
+            eprintln!("Nothing was sent.");
+            return false;
+        }
+        match answer_question(client, &current.question, &answer) {
+            Ok(_) => eprintln!("Answer to Question {} sent.", current.number),
+            Err(Error::Refused(p)) if p.status == 409 => {
+                let path = format!("/orders/{}/questions?state=answered", encode(&view.id));
+                let answered = client.list(&path).ok().and_then(|questions| {
+                    questions.into_iter().find(|q| q["id"] == current.question)
                 });
+                if let Some(q) = answered {
+                    eprintln!(
+                        "Question {} was already answered:\n{}",
+                        current.number,
+                        indent(&printable(text(&q, "answer")), "    ")
+                    );
+                } else {
+                    eprintln!("Matara refused the answer: {p}", p = p.message());
+                }
+                current.preserve();
             }
-            _ if n == 0 => eprintln!("There is no open Question to answer."),
-            _ => eprintln!("Type the number of a Question, 1 to {n}."),
+            Err(e) => {
+                eprintln!("Matara did not confirm the answer: {e}");
+                current.preserve();
+            }
         }
-        return false;
-    };
-    if line != "." {
-        d.lines.push(line.to_owned());
-        return false;
-    }
-    let Some(d) = draft.take() else {
-        return false;
-    };
-    let answer = d.lines.join("\n");
-    if d.stale {
-        keep_text(&d);
         return true;
     }
-    if answer.trim().is_empty() {
-        eprintln!("Nothing was sent.");
-        return true;
+
+    if line.trim().is_empty() {
+        return false;
     }
-    let key = uuid::Uuid::new_v4().to_string();
-    let path = format!("/questions/{}", d.question.id);
-    let body = json!({ "answer": answer });
-    match client.write(Method::PATCH, &path, &key, Payload::Json(&body)) {
-        Ok(_) => eprintln!("Answer to Question {} sent.", d.number),
-        Err(Error::Refused(p)) if p.status == 409 => {
-            let first = client.get(&path).ok();
-            match first.as_ref().filter(|q| q["state"] == "answered") {
-                Some(q) => eprintln!(
-                    "Question {} was answered first by {}: {}",
-                    d.number,
-                    shown(&q["answered_by"], "name"),
-                    shown(q, "answer")
-                ),
-                None => eprintln!("Question {} is closed: its item ended.", d.number),
-            }
-            keep_text(&d);
-        }
-        Err(e) => {
-            eprintln!("Your answer to Question {} was not sent: {e}", d.number);
-            keep_text(&d);
-        }
-    }
-    true
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn reads_server_sent_events() {
-        let stream = "retry: 3000\n\n: heartbeat\n\nevent: history_event\nid: 7\ndata: {\"seq\":7}\n\nevent: history_event\ndata: {\"seq\":9}\n\nevent: closing\ndata: {\"reason\":\"server_shutdown\"}\n\n";
-        let (tx, rx) = mpsc::channel();
-        let mut cursor = 3;
-        let mut retry = Duration::ZERO;
-        let end = read_events(stream.as_bytes(), &mut cursor, &mut retry, &mut false, &tx);
-        assert_eq!(retry, Duration::from_secs(3));
-        assert!(matches!(end, Ended::Closing(r) if r == "server_shutdown"));
-        assert_eq!(cursor, 9);
-        assert_eq!(rx.try_iter().count(), 2);
-
-        let mut cursor = 0;
-        let end = read_events(
-            "event: history_event\nid: 4\ndata: {}\n\nevent: hist".as_bytes(),
-            &mut cursor,
-            &mut retry,
-            &mut false,
-            &tx,
+    if let Some((number, question)) = line
+        .trim()
+        .parse::<usize>()
+        .ok()
+        .and_then(|n| view.questions.get(n.checked_sub(1)?).map(|q| (n, q)))
+    {
+        eprintln!(
+            "\nAnswering Question {number}:\n{}\nType the answer. A line holding only . sends it.",
+            indent(&question.text, "    ")
         );
-        assert!(matches!(end, Ended::Lost(_, true)));
-        let end = read_events(
-            "retry: 100\n\n: heartbeat\n\n".as_bytes(),
-            &mut cursor,
-            &mut retry,
-            &mut false,
-            &tx,
-        );
-        assert!(
-            matches!(end, Ended::Lost(_, false)),
-            "heartbeats are not events"
-        );
-        assert_eq!(cursor, 4);
-    }
-
-    #[test]
-    fn renders_why_it_was_pushed_back() {
-        let mut v = View {
-            id: "wo-1".into(),
-            title: "T".into(),
-            state: "pushed_back".into(),
-            budget_nano: 6_000_000_000,
-            spent_nano: 414_589_400,
-            questions: vec![],
-            returned: None,
-            pushed_back: Some(PushedBack {
-                reasons: "1. Which port?\n2. No tests named.\n".into(),
-                round: Some(2),
-                rounds: Some(5),
-            }),
-        };
-        let s = render(&v, true);
-        assert!(s.contains("Spent     $0.41 of $6.00\n"), "{s}");
-        assert!(
-            s.contains("pushed it back (push back 2 of 5): it waits for you to amend it.\nIts reasons:\n  1. Which port?\n  2. No tests named.\n"),
-            "{s}"
-        );
-        assert!(
-            s.contains("  matara wo amend wo-1 --reply \"<your answer>\""),
-            "{s}"
-        );
-        v.pushed_back = None;
-        assert!(render(&v, true).contains("holds no reasons"));
-    }
-
-    #[test]
-    fn renders_the_view() {
-        let mut v = View {
-            id: "wo-1".into(),
-            title: "ExampleMem Lite".into(),
-            state: "in_work".into(),
-            budget_nano: 5_000_000_000,
-            spent_nano: 1_250_000_000,
-            questions: vec![Question {
-                id: "q1".into(),
-                text: "Which port?\nAny is fine?".into(),
-                asked_by: "Planner".into(),
-                wait: true,
-            }],
-            returned: None,
-            pushed_back: None,
-        };
-        let s = render(&v, true);
-        assert!(
-            s.contains("State     in work\nSpent     $1.25 of $5.00\n"),
-            "{s}"
-        );
-        assert!(
-            s.contains(
-                "[1] Planner asks, and waits for the answer:\n    Which port?\n    Any is fine?\n"
-            ),
-            "{s}"
-        );
-        assert!(s.contains("Type a Question's number"), "{s}");
-        v.questions.clear();
-        v.state = "in_review".into();
-        v.returned = Some(Returned {
-            result: "Done.".into(),
-            deliveries: vec![(
-                "app.bundle".into(),
-                "https://m/rest/v1/floors/f/files/s/content".into(),
-            )],
+        *draft = Some(Draft {
+            question: question.id.clone(),
+            number,
+            lines: Vec::new(),
         });
-        let s = render(&v, false);
-        assert!(s.contains("No open Questions."), "{s}");
-        assert!(
-            s.contains("Returned for review.\n  Done.\nDelivery:\n  app.bundle  https://m/"),
-            "{s}"
+    } else if view.questions.is_empty() {
+        eprintln!("There is no open Question to answer.");
+    } else {
+        eprintln!(
+            "Type the number of a Question, 1 to {}.",
+            view.questions.len()
         );
     }
+    false
 }

@@ -89,8 +89,13 @@ struct Proxy {
 }
 
 impl Proxy {
-    fn open(dir: &Path) -> Result<Proxy, String> {
-        let s = Settings::load(dir)?;
+    fn open(dir: &Path, s: &Settings) -> Result<Proxy, String> {
+        if s.get(super::EXTERNAL_PROXY_URL).is_some() {
+            return Err(
+                "This installation uses an external model proxy. Manage its sign-ins directly."
+                    .to_owned(),
+            );
+        }
         let (Some(port), Some(key)) = (s.get("PROXY_PORT"), s.get("PROXY_MANAGEMENT_KEY")) else {
             return Err(format!(
                 "no Matara was set up by `matara docker up` in {}: run `matara docker up`",
@@ -98,12 +103,13 @@ impl Proxy {
             ));
         };
         let http = Client::builder()
+            .no_proxy()
             .timeout(Duration::from_secs(10))
             .build()
             .map_err(|e| e.to_string())?;
         Ok(Proxy {
             http,
-            base: format!("http://127.0.0.1:{port}/v8/management"),
+            base: format!("http://localhost:{port}/v8/management"),
             key: key.to_owned(),
         })
     }
@@ -162,7 +168,11 @@ impl Proxy {
 }
 
 pub fn run(dir: &Path, a: &LoginArgs) -> Result<(), String> {
-    let proxy = Proxy::open(dir)?;
+    let settings = Settings::load(dir)?;
+    let proxy = Proxy::open(dir, &settings)?;
+    if let Some(port) = settings.get("MATARA_PORT") {
+        say(format!("Matara runs at http://localhost:{port}"));
+    }
     let name = a.provider.name();
     if a.device_code && a.provider != Provider::Codex {
         return Err(
@@ -393,8 +403,10 @@ fn is_noise(text: &str) -> bool {
 }
 
 /// One line per provider for `matara docker status`; a proxy that cannot be asked is said, not hidden.
-pub fn print_signins(dir: &Path) {
-    let Ok(proxy) = Proxy::open(dir) else { return };
+pub fn print_signins(dir: &Path, settings: &Settings) {
+    let Ok(proxy) = Proxy::open(dir, settings) else {
+        return;
+    };
     for p in [Provider::Claude, Provider::Codex] {
         let line = match proxy.accounts(p) {
             Ok(a) if a.is_empty() => format!("not signed in (matara docker login {})", p.name()),
@@ -415,7 +427,7 @@ pub fn print_signins(dir: &Path) {
 mod tests {
     use super::*;
 
-    const OUTPUT: &str = "\nCLIProxyAPI Version: v8.1.1, Commit: 6eb8554\n[2026-11-28 12:07:58] [info ] [main.go:609] CLIProxyAPI Version: v8.1.1\nTo authenticate from a remote machine, an SSH tunnel may be required.\n================\n  Run one of the following commands on your local machine (NOT the server):\n  ssh -L 54545:127.0.0.1:54545 root@203.0.113.9 -p 22\n================\nVisit the following URL to continue authentication:\nhttps://claude.ai/oauth/authorize?client_id=x&code=true&state=y\nWaiting for Claude authentication callback...\nPaste the callback URL (or press Enter to keep waiting): ";
+    const OUTPUT: &str = "\nCLIProxyAPI Version: v8.1.1\n[2026-01-01 12:07:58] [info ] [main.go:609] CLIProxyAPI Version: v8.1.1\nTo authenticate from a remote machine, an SSH tunnel may be required.\n================\n  Run one of the following commands on your local machine (NOT the server):\n  ssh -L 54545:127.0.0.1:54545 root@203.0.113.9 -p 22\n================\nVisit the following URL to continue authentication:\nhttps://claude.example.com/oauth/authorize?client_id=x&code=true&state=y\nWaiting for Claude authentication callback...\nPaste the callback URL (or press Enter to keep waiting): ";
 
     fn all(f: &mut Filter, text: &str, piece: usize) -> Vec<String> {
         let mut shown: Vec<String> = text
@@ -434,7 +446,7 @@ mod tests {
         assert_eq!(
             shown,
             [
-                "https://claude.ai/oauth/authorize?client_id=x&code=true&state=y",
+                "https://claude.example.com/oauth/authorize?client_id=x&code=true&state=y",
                 "Paste the callback URL (or press Enter to keep waiting):"
             ]
         );
@@ -450,12 +462,12 @@ mod tests {
         let mut f = Filter::default();
         let shown = all(
             &mut f,
-            "Open this link to sign in: https://claude.ai/x?a=1&b=2\nError response from daemon: pull access denied for matara/x\n",
+            "Open this link to sign in: https://claude.example.com/x?a=1&b=2\nError response from daemon: pull access denied for matara/x\n",
             64,
         );
         assert_eq!(shown.len(), 2, "{shown:?}");
         assert!(
-            shown[0].contains("https://claude.ai/x?a=1&b=2")
+            shown[0].contains("https://claude.example.com/x?a=1&b=2")
                 && shown[1].contains("pull access denied")
         );
     }

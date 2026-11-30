@@ -4,26 +4,11 @@ use std::{
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     process::{Command, Output, Stdio},
-    sync::{Arc, Mutex},
+    sync::Mutex,
 };
 
-use axum::{
-    Json, Router,
-    extract::{Path as UrlPath, State},
-    http::StatusCode,
-    routing::get,
-};
-use serde_json::{Value, json};
-
-#[derive(Default)]
-struct Fake {
-    accounts: Vec<Value>,
-    /// Secrets of the tokens made for matara-docker, the only ones that do not work after a reset.
-    tokens_made: usize,
-    tokens: Vec<Value>,
-}
-
-type Shared = Arc<Mutex<Fake>>;
+use axum::{Json, Router, http::StatusCode, routing::get};
+use serde_json::json;
 
 fn free_port() -> u16 {
     std::net::TcpListener::bind("127.0.0.1:0")
@@ -35,64 +20,25 @@ fn free_port() -> u16 {
 
 /// The fake Matara, listening on a free port a moment after this returns: `up` refuses a port that is taken, and
 /// waits for the engine to answer.
-fn start_matara() -> (u16, Shared) {
+fn start_matara() -> u16 {
     let port = free_port();
-    let state: Shared = Arc::default();
     let app = Router::new()
-        .route("/readyz", get(|| async { "ok" }))
+        .route("/favicon.ico", get(|| async { "ok" }))
         .route(
             "/rest/v1/floors",
-            get(|| async { Json(json!({"data": [], "next_cursor": null})) }),
-        )
-        .route(
-            "/rest/v1/service_accounts",
-            get(|State(s): State<Shared>| async move {
-                Json(json!({"data": s.lock().unwrap().accounts.clone(), "next_cursor": null}))
-            })
-            .post(|State(s): State<Shared>, Json(b): Json<Value>| async move {
-                assert_eq!(b["role"], "admin");
-                let a =
-                    json!({"id": "sa1", "name": b["name"], "status": "active", "role": "admin"});
-                s.lock().unwrap().accounts.push(a.clone());
-                (StatusCode::CREATED, Json(a))
+            get(|headers: axum::http::HeaderMap| async move {
+                match headers.get("authorization").and_then(|h| h.to_str().ok()) {
+                    Some("Bearer mtr_owner_secret" | "Bearer mtr_runtime_secret") => (
+                        StatusCode::OK,
+                        Json(json!({"data": [], "next_after": null})),
+                    ),
+                    _ => (
+                        StatusCode::UNAUTHORIZED,
+                        Json(json!({"detail": "unauthorized"})),
+                    ),
+                }
             }),
-        )
-        .route(
-            "/rest/v1/service_accounts/{id}/api_tokens",
-            get(|State(s): State<Shared>| async move {
-                Json(json!({"data": s.lock().unwrap().tokens.clone(), "next_cursor": null}))
-            })
-            .post(
-                |State(s): State<Shared>, UrlPath(_): UrlPath<String>| async move {
-                    let mut s = s.lock().unwrap();
-                    s.tokens_made += 1;
-                    let id = format!("tok{}", s.tokens_made);
-                    s.tokens.push(json!({"id": id, "revoked_at": null}));
-                    (
-                        StatusCode::CREATED,
-                        Json(json!({"secret": format!("mtr_sa_{}", s.tokens_made)})),
-                    )
-                },
-            ),
-        )
-        .route(
-            "/rest/v1/api_tokens/{id}",
-            axum::routing::delete(
-                |State(s): State<Shared>, UrlPath(id): UrlPath<String>| async move {
-                    for t in s
-                        .lock()
-                        .unwrap()
-                        .tokens
-                        .iter_mut()
-                        .filter(|t| t["id"] == id)
-                    {
-                        t["revoked_at"] = json!("now");
-                    }
-                    StatusCode::NO_CONTENT
-                },
-            ),
-        )
-        .with_state(state.clone());
+        );
     std::thread::spawn(move || {
         let rt = tokio::runtime::Runtime::new().unwrap();
         rt.block_on(async move {
@@ -103,23 +49,21 @@ fn start_matara() -> (u16, Shared) {
             axum::serve(l, app).await.unwrap();
         });
     });
-    (port, state)
+    port
 }
 
-/// A folder with a `docker` script: it records its arguments in `calls`, answers the engine's owner-token command
-/// with what `owner-token.json` holds, and lists no containers.
-fn fake_docker(dir: &Path, owner_token_answer: &str) -> PathBuf {
+/// A Docker stub that records commands and returns release credentials.
+fn fake_docker(dir: &Path) -> PathBuf {
     let bin = dir.join("bin");
     std::fs::create_dir_all(&bin).unwrap();
-    std::fs::write(dir.join("owner-token.json"), owner_token_answer).unwrap();
     let script = format!(
         r#"#!/bin/sh
 PATH=/usr/bin:/bin
 echo "$@" >> "{d}/calls"
 case "$*" in
-  *" exec "*) cat "{d}/owner-token.json" ;;
-  *" ps "*) echo '{{"Service":"matara","State":"running","Health":""}}'
-            echo '{{"Service":"walgit","State":"running","Health":"healthy"}}'
+  *" bin/first-owner "*) printf '%s\n' 'Email: owner@example.com' 'Password: web-password' 'Token: mtr_owner_secret' ;;
+  *"bin/runtime-token "*) printf '%s\n' 'mtr_runtime_secret' ;;
+  *" ps "*) echo '{{"Service":"engine","State":"running","Health":""}}'
             echo '{{"Service":"runner-build","State":"running","Health":""}}' ;;
   *" run "*) if [ -f "{d}/run-output" ]; then cat "{d}/run-output"; fi
              if [ -f "{d}/run-hangs" ]; then exec sleep 30; fi
@@ -180,14 +124,11 @@ fn proxy_port(engine: u16) -> u16 {
     p
 }
 
-const CREATED: &str =
-    r#"{"status":"created","id":"t1","name":"matara-cli","token":"mtr_owner_secret"}"#;
-
 #[test]
 fn up_saves_the_token_privately_and_twice_changes_nothing() {
     let tmp = tempfile::tempdir().unwrap();
-    let (port, state) = start_matara();
-    let bin = fake_docker(tmp.path(), CREATED);
+    let port = start_matara();
+    let bin = fake_docker(tmp.path());
     let home = tmp.path().join("home");
 
     let first = matara(&home, &bin, port, &["up"]);
@@ -212,9 +153,15 @@ fn up_saves_the_token_privately_and_twice_changes_nothing() {
             .unwrap()
             .contains("INSTANCE=stack-")
     );
-    let sa_token = local.join("secrets/matara-docker-token");
-    assert_eq!(mode(&sa_token), 0o600);
-    assert_eq!(std::fs::read_to_string(&sa_token).unwrap(), "mtr_sa_1");
+    let runtime_token = local.join("secrets/runtime-token");
+    assert_eq!(mode(&runtime_token), 0o600);
+    assert_eq!(
+        std::fs::read_to_string(runtime_token).unwrap().trim(),
+        "mtr_runtime_secret"
+    );
+    let password = local.join("secrets/owner-password");
+    assert_eq!(mode(&password), 0o600);
+    assert_eq!(std::fs::read_to_string(password).unwrap(), "web-password");
     // The proxy key runners use is the one in the proxy's config.
     let key = std::fs::read_to_string(local.join("secrets/proxy-key")).unwrap();
     assert!(
@@ -223,56 +170,31 @@ fn up_saves_the_token_privately_and_twice_changes_nothing() {
             .contains(&key)
     );
 
-    // The engine now says the token exists; the saved one still works, and so does matara-docker's.
-    std::fs::write(
-        tmp.path().join("owner-token.json"),
-        r#"{"status":"exists","id":"t1","name":"matara-cli"}"#,
+    let second = docker_cmd(
+        &home,
+        &bin,
+        &["up", "--proxy-port", &proxy_port(port).to_string()],
     )
+    .env_remove("MATARA_STACK_PORT")
+    .env_remove("MATARA_CONFIG")
+    .env_remove("XDG_CONFIG_HOME")
+    .output()
     .unwrap();
-    let second = matara(&home, &bin, port, &["up"]);
     assert!(second.status.success(), "{}", text(&second));
     assert_eq!(std::fs::read_to_string(&saved).unwrap(), config);
-    let s = state.lock().unwrap();
-    assert_eq!(
-        (s.accounts.len(), s.tokens_made),
-        (1, 1),
-        "a second run made something new"
-    );
-}
-
-#[test]
-fn a_lost_saved_token_is_said_and_never_replaced_unasked() {
-    let tmp = tempfile::tempdir().unwrap();
-    let (port, _) = start_matara();
-    let bin = fake_docker(
-        tmp.path(),
-        r#"{"status":"exists","id":"t1","name":"matara-cli"}"#,
-    );
-    let o = matara(&tmp.path().join("home"), &bin, port, &["up"]);
-    assert!(!o.status.success());
-    assert!(text(&o).contains("--replace-token"), "{}", text(&o));
     let calls = std::fs::read_to_string(tmp.path().join("calls")).unwrap();
-    assert!(!calls.contains("--replace"), "{calls}");
-
-    let again = matara(
-        &tmp.path().join("home"),
-        &bin,
-        port,
-        &["up", "--replace-token"],
-    );
-    assert!(!again.status.success()); // the fake still answers "exists"
+    assert_eq!(calls.matches("bin/first-owner").count(), 1, "{calls}");
+    assert_eq!(calls.matches("bin/runtime-token").count(), 1, "{calls}");
     assert!(
-        std::fs::read_to_string(tmp.path().join("calls"))
-            .unwrap()
-            .contains("owner-token --name matara-cli --replace")
+        calls.find("bin/runtime-token").unwrap() < calls.find("--no-deps matara-docker").unwrap()
     );
 }
 
 #[test]
 fn down_keeps_the_data_unless_asked_and_deleting_needs_a_yes() {
     let tmp = tempfile::tempdir().unwrap();
-    let (port, _) = start_matara();
-    let bin = fake_docker(tmp.path(), CREATED);
+    let port = start_matara();
+    let bin = fake_docker(tmp.path());
     let home = tmp.path().join("home");
     assert!(matara(&home, &bin, port, &["up"]).status.success());
 
@@ -325,20 +247,21 @@ fn without_docker_it_says_so() {
 }
 
 #[test]
-fn every_published_port_is_on_this_machine_only() {
+fn the_engine_and_model_proxy_are_bound_to_loopback() {
     let compose = include_str!("../src/stack/templates/compose.yaml");
-    for line in compose.lines().filter(|l| {
-        l.contains(":8080\"") || l.contains("\"127.0.0.1") || l.trim_start().starts_with("ports:")
-    }) {
-        assert!(!line.contains("0.0.0.0"), "{line}");
-    }
+    let proxy = include_str!("../src/stack/templates/compose-proxy.yaml");
     let published: Vec<_> = compose
         .lines()
+        .chain(proxy.lines())
         .filter(|l| l.trim_start().starts_with("- \"") && l.contains(':'))
+        .map(str::trim)
         .collect();
-    assert!(
-        !published.is_empty() && published.iter().all(|l| l.contains("\"127.0.0.1:")),
-        "{published:?}"
+    assert_eq!(
+        published,
+        [
+            r#"- "127.0.0.1:${MATARA_PORT}:4000""#,
+            r#"- "127.0.0.1:${PROXY_PORT}:8317""#,
+        ]
     );
 }
 
@@ -394,10 +317,10 @@ fn a_saved_token_is_never_sent_to_another_address() {
 }
 
 #[test]
-fn up_does_not_take_over_another_saved_address_and_keeps_its_token_across_a_port_change() {
+fn up_does_not_take_over_another_saved_address() {
     let tmp = tempfile::tempdir().unwrap();
-    let (port, _) = start_matara();
-    let bin = fake_docker(tmp.path(), CREATED);
+    let port = start_matara();
+    let bin = fake_docker(tmp.path());
     let home = tmp.path().join("home");
     config_with(
         &home,
@@ -422,7 +345,7 @@ fn a_port_in_use_or_a_folder_that_is_not_ours_stops_up_with_the_flag_to_change()
     let tmp = tempfile::tempdir().unwrap();
     let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = taken.local_addr().unwrap().port();
-    let bin = fake_docker(tmp.path(), CREATED);
+    let bin = fake_docker(tmp.path());
     let o = matara(&tmp.path().join("home"), &bin, port, &["up"]);
     assert!(
         !o.status.success()
@@ -482,8 +405,8 @@ fn start_proxy(port: u16) {
 #[test]
 fn status_and_login_use_the_proxy_and_open_the_sign_in_port_only_for_the_login() {
     let tmp = tempfile::tempdir().unwrap();
-    let (port, _) = start_matara();
-    let bin = fake_docker(tmp.path(), CREATED);
+    let port = start_matara();
+    let bin = fake_docker(tmp.path());
     let home = tmp.path().join("home");
     assert!(matara(&home, &bin, port, &["up"]).status.success());
     let compose = std::fs::read_to_string(home.join(".matara/docker/compose.yaml")).unwrap();
@@ -505,6 +428,7 @@ fn status_and_login_use_the_proxy_and_open_the_sign_in_port_only_for_the_login()
     };
     let status = run(&["status"]);
     let out = text(&status);
+    assert!(out.contains(&format!("Address: http://localhost:{port}")));
     assert!(
         out.contains("signed in as a@example.com") && out.contains("needs a new sign-in: expired"),
         "{out}"
@@ -514,6 +438,7 @@ fn status_and_login_use_the_proxy_and_open_the_sign_in_port_only_for_the_login()
     let calls_before = std::fs::read_to_string(tmp.path().join("calls")).unwrap();
     let noop = run(&["login", "claude"]);
     assert!(text(&noop).contains("Nothing to do"), "{}", text(&noop));
+    assert!(text(&noop).contains(&format!("http://localhost:{port}")));
     assert_eq!(
         std::fs::read_to_string(tmp.path().join("calls")).unwrap(),
         calls_before
@@ -530,11 +455,11 @@ fn status_and_login_use_the_proxy_and_open_the_sign_in_port_only_for_the_login()
     );
 }
 
-const PROXY_OUTPUT: &str = "CLIProxyAPI Version: v8.1.1\n[2026-11-28 12:07:29] [info ] banner\nTo authenticate from a remote machine, an SSH tunnel may be required.\n========\n  ssh -L 54545:127.0.0.1:54545 root@203.0.113.9 -p 22\n========\nVisit the following URL to continue authentication:\nhttps://claude.ai/oauth/authorize?client_id=x&code=true\nWaiting for Claude authentication callback...\n";
+const PROXY_OUTPUT: &str = "CLIProxyAPI Version: v8.1.1\n[2026-01-01 12:07:29] [info ] banner\nTo authenticate from a remote machine, an SSH tunnel may be required.\n========\n  ssh -L 54545:127.0.0.1:54545 root@203.0.113.9 -p 22\n========\nVisit the following URL to continue authentication:\nhttps://claude.example.com/oauth/authorize?client_id=x&code=true\nWaiting for Claude authentication callback...\n";
 
 fn up_with_proxy(tmp: &Path) -> (PathBuf, PathBuf) {
-    let (port, _) = start_matara();
-    let bin = fake_docker(tmp, CREATED);
+    let port = start_matara();
+    let bin = fake_docker(tmp);
     let home = tmp.join("home");
     assert!(matara(&home, &bin, port, &["up"]).status.success());
     start_proxy(proxy_port(port));
@@ -562,7 +487,7 @@ fn login_shows_the_address_and_the_result_and_nothing_else_of_the_proxys_output(
     let out = text(&o);
     assert!(o.status.success(), "{out}");
     assert!(
-        out.contains("https://claude.ai/oauth/authorize?client_id=x&code=true\n"),
+        out.contains("https://claude.example.com/oauth/authorize?client_id=x&code=true\n"),
         "{out}"
     );
     assert!(
@@ -629,8 +554,8 @@ fn down_removes_what_matara_docker_started_and_status_lists_it() {
 #[test]
 fn an_install_keeps_the_project_it_was_made_with() {
     let tmp = tempfile::tempdir().unwrap();
-    let (port, _) = start_matara();
-    let bin = fake_docker(tmp.path(), CREATED);
+    let port = start_matara();
+    let bin = fake_docker(tmp.path());
     let home = tmp.path().join("home");
     assert!(
         matara(&home, &bin, port, &["up", "--project", "foo"])
@@ -644,11 +569,6 @@ fn an_install_keeps_the_project_it_was_made_with() {
         .unwrap();
     assert!(down.status.success(), "{}", text(&down));
     // A plain up keeps foo; another project for the same install is refused.
-    std::fs::write(
-        tmp.path().join("owner-token.json"),
-        r#"{"status":"exists","id":"t1","name":"matara-cli"}"#,
-    )
-    .unwrap();
     let again = matara(&home, &bin, port, &["up"]);
     assert!(again.status.success(), "{}", text(&again));
     let other = matara(&home, &bin, port, &["up", "--project", "bar"]);
@@ -678,7 +598,7 @@ fn a_failed_login_shows_what_the_helper_said() {
     let tmp = tempfile::tempdir().unwrap();
     let (home, bin) = up_with_proxy(tmp.path());
     std::fs::write(tmp.path().join("run-fails"), "").unwrap();
-    std::fs::write(tmp.path().join("run-output"), "[2026-11-28 12:00:00] [info ] starting\nVisit the following URL to continue authentication:\nhttps://claude.ai/oauth/authorize?x=1&y=2\n").unwrap();
+    std::fs::write(tmp.path().join("run-output"), "[2026-01-01 12:00:00] [info ] starting\nVisit the following URL to continue authentication:\nhttps://claude.example.com/oauth/authorize?x=1&y=2\n").unwrap();
     let o = docker_cmd(&home, &bin, &["login", "claude", "--force"])
         .output()
         .unwrap();
@@ -686,11 +606,11 @@ fn a_failed_login_shows_what_the_helper_said() {
     assert!(!o.status.success(), "{out}");
     assert!(
         out.contains("pull access denied")
-            && out.contains("[2026-11-28 12:00:00] [info ] starting"),
+            && out.contains("[2026-01-01 12:00:00] [info ] starting"),
         "{out}"
     );
     assert!(
-        out.contains("https://claude.ai/oauth/authorize?x=1&y=2"),
+        out.contains("https://claude.example.com/oauth/authorize?x=1&y=2"),
         "{out}"
     );
 }

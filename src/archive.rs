@@ -14,15 +14,32 @@ pub const MAX_ENTRIES: usize = 1_000;
 pub const MAX_BYTES: u64 = 32 * 1024 * 1024;
 const PATH_MAX: usize = 512;
 
-/// One path of a Skill: a regular file, or a symbolic link.
+/// One path of a Skill. Directories containing another entry are implied.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Entry {
     File { data: Vec<u8>, exec: bool },
     Link(String),
+    Directory,
 }
 
 /// The files of a Skill, by path relative to its folder, with `/`.
 pub type Files = BTreeMap<String, Entry>;
+
+fn parents<'a>(paths: impl Iterator<Item = &'a String>) -> BTreeSet<&'a str> {
+    paths
+        .flat_map(|path| path.match_indices('/').map(|(i, _)| &path[..i]))
+        .collect()
+}
+
+pub fn keep_empty_dirs(files: &mut Files, dirs: BTreeSet<String>) {
+    let implied = parents(files.keys().chain(&dirs));
+    let empty: Vec<_> = dirs
+        .iter()
+        .filter(|path| !implied.contains(path.as_str()))
+        .cloned()
+        .collect();
+    files.extend(empty.into_iter().map(|path| (path, Entry::Directory)));
+}
 
 /// Finder litter: `.DS_Store` and AppleDouble `._*` files.
 pub fn ignorable(name: &str) -> bool {
@@ -114,8 +131,14 @@ pub fn check(entries: &Files) -> Vec<String> {
         let own: Vec<&str> = rel.split('/').collect();
         problems.extend(through(entries, rel, &own));
     }
-    if entries.len() > MAX_ENTRIES {
-        problems.push(format!("{} files, at most {MAX_ENTRIES}", entries.len()));
+    let implied = parents(entries.keys());
+    let count = entries.len()
+        + implied
+            .iter()
+            .filter(|dir| !entries.contains_key(**dir))
+            .count();
+    if count > MAX_ENTRIES {
+        problems.push(format!("{count} entries, at most {MAX_ENTRIES}"));
     }
     if !matches!(entries.get("SKILL.md"), Some(Entry::File { .. })) {
         problems.push("a regular SKILL.md at the top is required".to_owned());
@@ -132,7 +155,7 @@ fn through(entries: &Files, entry: &str, segs: &[&str]) -> Option<String> {
             Some(Entry::File { .. }) => {
                 Some(format!("{entry}: goes through {here:?}, which is a file"))
             }
-            None => None,
+            Some(Entry::Directory) | None => None,
         }
     })
 }
@@ -145,16 +168,13 @@ pub fn pack(entries: &Files) -> Result<Vec<u8>, String> {
         .mtime(0)
         .write(Vec::new(), Compression::best());
     let mut tar = Builder::new(gz);
-    let dirs: BTreeSet<String> = entries
-        .keys()
-        .flat_map(|rel| {
-            let parts: Vec<&str> = rel.split('/').collect();
-            (1..parts.len())
-                .map(|i| parts[..i].join("/"))
-                .collect::<Vec<_>>()
-        })
-        .collect();
-    for d in &dirs {
+    let mut dirs = parents(entries.keys());
+    dirs.extend(
+        entries
+            .iter()
+            .filter_map(|(path, entry)| matches!(entry, Entry::Directory).then_some(path.as_str())),
+    );
+    for d in dirs {
         let mut h = Header::new_gnu();
         h.set_entry_type(EntryType::Directory);
         h.set_mode(0o755);
@@ -167,6 +187,7 @@ pub fn pack(entries: &Files) -> Result<Vec<u8>, String> {
         let mut h = Header::new_gnu();
         h.set_mtime(0);
         match entry {
+            Entry::Directory => continue,
             Entry::Link(target) => {
                 h.set_entry_type(EntryType::Symlink);
                 h.set_mode(0o777);
@@ -215,10 +236,10 @@ pub fn unpack(archive: &[u8]) -> Result<Files, String> {
             continue;
         }
         let is_dir = kind == EntryType::Directory;
-        if out.len() + dirs.len() > MAX_ENTRIES {
+        if out.len() + dirs.len() >= MAX_ENTRIES {
             return Err(format!("the archive holds more than {MAX_ENTRIES} entries"));
         }
-        if out.contains_key(&rel) || (dirs.contains(&rel) && !is_dir) {
+        if out.contains_key(&rel) || dirs.contains(&rel) {
             return Err(format!("the entry {raw:?} is listed twice"));
         }
         let link = || {
@@ -281,6 +302,7 @@ pub fn unpack(archive: &[u8]) -> Result<Files, String> {
             ));
         }
     }
+    keep_empty_dirs(&mut out, dirs);
     let problems = check(&out);
     if problems.is_empty() {
         Ok(out)

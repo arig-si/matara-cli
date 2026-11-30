@@ -1,0 +1,11 @@
+  model-proxy:
+    image: eceasy/cli-proxy-api:v8.1.1@sha256:e2f9c436ff992ef5830227ccc9fb67d40246bb1420708fbcd18e1de675e88c98
+    command: ["/CLIProxyAPI/CLIProxyAPI", "-config", "/config/cliproxy.yaml", "-local-model"]
+    environment:
+      HOME: /data
+      TZ: UTC
+    volumes:
+      - ./config/cliproxy.yaml:/config/cliproxy.yaml:ro
+      - proxy-data:/data
+    ports:
+      - "127.0.0.1:${PROXY_PORT}:8317"
