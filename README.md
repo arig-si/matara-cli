@@ -1,6 +1,6 @@
 # matara-cli
 
-[Install the `matara` command](#install), then run `matara docker up` to start a local Matara stack. See the [quickstart](https://github.com/arig-si/matara-ce#quickstart) for the full walk-through.
+[Install the `matara` command](#install), then run `matara docker up` to start a local Matara stack. See the [quickstart](https://arig-si.github.io/getting-started/quickstart/) for the full walk-through.
 
 Already have a Matara running? See [Connect to an existing Matara](#connect-to-an-existing-matara).
 
