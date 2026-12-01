@@ -4,6 +4,8 @@ All notable changes to matara-cli are listed here. The format follows [Keep a Ch
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-01
+
 ### Added
 
 - `matara floor secret set|list|status|delete` manage Floor secrets for Station MCP servers. (#1)
