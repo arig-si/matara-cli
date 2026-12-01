@@ -11,6 +11,112 @@ use std::sync::{
 };
 
 #[test]
+fn shows_a_setup_failure_as_held_with_its_exact_authorized_tail() {
+    const TAIL: &str = "preparing tools\n\n  config missing\t☃\n";
+    let url = server(|method, uri, _| {
+        assert_eq!(method, "GET");
+        let path = uri.strip_prefix("/rest/v1/orders/").unwrap_or(uri);
+        match path.split_once('/').unwrap_or((path, "")) {
+            (id @ ("held" | "private" | "normal"), "") => ok(json!({
+                "id": id, "title": "Prepare tools", "state": "in_handoff", "root_item_id": "root",
+                "floor_id": "floor", "revision_id": "rev"
+            })),
+            (id @ ("held" | "private" | "normal"), "items?limit=100") => {
+                let mut root = json!({"id": "root", "station_id": "build", "state": "in_handoff", "title": "Prepare tools"});
+                if id != "normal" {
+                    root["held_kind"] = json!("gave_up");
+                    root["held_detail"] = json!("setup failed (exit 17)");
+                    root["wanted"] = json!({"value": "idle", "reason": "held_gave_up", "detail": "setup failed (exit 17)"});
+                    if id == "held" {
+                        root["setup_output"] = json!(TAIL);
+                    }
+                } else {
+                    root["wanted"] = json!({"value": "running"});
+                }
+                ok(json!([root]))
+            }
+            _ if uri == "/rest/v1/revisions/rev/stations?limit=100" => {
+                ok(json!([{"id": "build", "name": "build"}]))
+            }
+            _ if uri == "/rest/v1/orders?order=desc&limit=20" => ok(json!([
+                {"id": "held", "title": "Prepare tools", "state": "in_handoff", "held_kind": "gave_up"},
+                {"id": "normal", "title": "Normal order", "state": "in_handoff", "held_kind": null},
+                {"id": "finished", "title": "Finished order", "state": "accepted", "held_kind": "gave_up"}
+            ])),
+            _ if uri.contains("/floors?")
+                || uri.contains("/revisions?")
+                || uri.contains("/questions?")
+                || uri.contains("/approval-requests?")
+                || uri.contains("/history?") =>
+            {
+                ok(json!([]))
+            }
+            _ => panic!("unexpected {uri}"),
+        }
+    });
+    let run = |args: &[&str]| {
+        let output = matara(&url, args).output().unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).unwrap()
+    };
+
+    let text = run(&["show", "held", "-o", "text"]);
+    assert!(text.contains("State   Held\n"), "{text}");
+    assert!(text.contains("Prepare tools  held · $0.00\n"), "{text}");
+    assert!(
+        text.contains("held, nobody runs it: its agent gave up (setup failed (exit 17))"),
+        "{text}"
+    );
+    assert!(
+        text.contains("    Setup output:\n    preparing tools\n    \n      config missing\t☃\n"),
+        "{text}"
+    );
+    assert!(!text.contains("starting"), "{text}");
+    let watch = run(&["show", "held", "--watch", "-o", "text"]);
+    assert!(watch.contains(&text), "{watch}");
+    assert!(watch.contains("Stopped watching:"), "{watch}");
+
+    for args in [
+        ["show", "held", "-o", "json"].as_slice(),
+        &["show", "held", "--watch", "-o", "json"],
+    ] {
+        let report: Value = serde_json::from_str(&run(args)).unwrap();
+        assert_eq!(report["state"], "in_handoff");
+        assert_eq!(report["status"], "held");
+        assert_eq!(report["items"][0]["status"], "held");
+        assert_eq!(report["trouble"][0]["setup_output"], TAIL);
+        assert_eq!(report["settled"], true);
+    }
+
+    let private: Value = serde_json::from_str(&run(&["show", "private", "-o", "json"])).unwrap();
+    assert_eq!(private["status"], "held");
+    assert!(private["trouble"][0].get("setup_output").is_none());
+    let normal: Value = serde_json::from_str(&run(&["show", "normal", "-o", "json"])).unwrap();
+    assert_eq!(normal["state"], "in_handoff");
+    assert_eq!(normal["status"], "the Floor is reading the request");
+    assert_eq!(
+        normal["items"][0]["activity"],
+        "starting: no runner has reported yet"
+    );
+    assert_eq!(normal["trouble"], json!([]));
+
+    let list = run(&["list", "-o", "text"]);
+    let states: Vec<_> = list
+        .lines()
+        .map(|line| line.split_whitespace().next().unwrap())
+        .collect();
+    assert_eq!(states, ["held", "starting", "done"], "{list}");
+    let list: Value = serde_json::from_str(&run(&["list", "-o", "json"])).unwrap();
+    assert_eq!(list["work_orders"][0]["state"], "held");
+    assert_eq!(list["work_orders"][1]["state"], "in_handoff");
+    assert_eq!(list["work_orders"][2]["state"], "accepted");
+}
+
+#[test]
 fn watches_the_tree_until_a_question_is_addressed_to_the_caller() {
     let polls = Arc::new(AtomicUsize::new(0));
     let count = polls.clone();

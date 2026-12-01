@@ -1,7 +1,7 @@
 //! Floor commands against the Phoenix REST resource shapes.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     io::Write,
     path::Path,
     process::{Command, Output, Stdio},
@@ -29,6 +29,8 @@ struct Fake {
     uploads: usize,
     refuse_station: bool,
     secrets: BTreeMap<(String, String), String>,
+    extensions: BTreeMap<String, Value>,
+    registrations: usize,
 }
 
 type Shared = Arc<Mutex<Fake>>;
@@ -47,19 +49,19 @@ fn metadata(name: &str) -> Value {
     json!({"name": name, "last_set_at": TIMESTAMP})
 }
 
-fn secret_page(uri: &Uri, rows: Vec<Value>) -> Response {
+fn named_page(uri: &Uri, field: &str, rows: Vec<Value>) -> Response {
     // Return one row at a time to exercise pagination on tiny fixtures.
     let query = uri.query().unwrap();
     assert!(query.starts_with("limit=100"));
     let after = query.split_once("&after=").map_or("", |(_, cursor)| cursor);
     let mut rest = rows
         .into_iter()
-        .filter(|row| row["name"].as_str().unwrap() > after);
+        .filter(|row| row[field].as_str().unwrap() > after);
     let row = rest.next();
     let next = row
         .as_ref()
         .filter(|_| rest.next().is_some())
-        .map(|row| &row["name"]);
+        .map(|row| &row[field]);
     Json(json!({"data": row.iter().collect::<Vec<_>>(), "next_after": next})).into_response()
 }
 
@@ -124,7 +126,8 @@ async fn route(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    assert_eq!(headers["authorization"], "Bearer mtr_test");
+    let owner = headers["authorization"] == "Bearer mtr_test";
+    assert!(owner || headers["authorization"] == "Bearer mtr_reader");
     assert!(!headers.contains_key("idempotency-key"));
     let mut f = s.lock().unwrap();
     let path: Vec<_> = uri
@@ -134,6 +137,56 @@ async fn route(
         .collect();
     let json_body = || serde_json::from_slice::<Value>(&body).unwrap();
     match (method, path.as_slice()) {
+        (_, ["extensions", ..]) if !owner => (
+            StatusCode::FORBIDDEN,
+            Json(json!({"errors": {"detail": "test-key-in-error"}})),
+        )
+            .into_response(),
+        (Method::PUT, ["extensions", identifier]) => {
+            let input = json_body();
+            assert_eq!(input.as_object().unwrap().len(), 1);
+            let address = input["address"].as_str().unwrap();
+            f.registrations += 1;
+            // Deliberately include an extra field on reads to exercise the CLI allowlist.
+            let row = json!({
+                "identifier": identifier, "address": address, "registered_at": TIMESTAMP,
+                "key": format!("test-key-{}", f.registrations)
+            });
+            f.extensions.insert(identifier.to_string(), row.clone());
+            resource(&row)
+        }
+        (Method::GET, ["extensions"]) => {
+            named_page(&uri, "identifier", f.extensions.values().cloned().collect())
+        }
+        (Method::DELETE, ["extensions", identifier]) => {
+            assert!(body.is_empty());
+            match f.extensions.remove(*identifier) {
+                Some(row) => resource(&row),
+                None => StatusCode::NOT_FOUND.into_response(),
+            }
+        }
+        (Method::GET, ["revisions", id, "extension-references"]) => {
+            let names: BTreeSet<_> = f
+                .stations
+                .values()
+                .filter(|station| station["revision_id"] == *id)
+                .filter_map(|station| station["extensions"].as_object())
+                .flat_map(|extensions| extensions.keys())
+                .collect();
+            named_page(
+                &uri,
+                "identifier",
+                names
+                    .into_iter()
+                    .map(|identifier| {
+                        json!({
+                            "identifier": identifier,
+                            "registered": f.extensions.contains_key(identifier)
+                        })
+                    })
+                    .collect(),
+            )
+        }
         (Method::GET, ["floors"]) => page(f.floors.values().cloned()),
         (Method::POST, ["floors"]) => {
             let body = json_body();
@@ -179,8 +232,9 @@ async fn route(
                 None => StatusCode::NOT_FOUND.into_response(),
             }
         }
-        (Method::GET, ["floors", id, "secrets"]) => secret_page(
+        (Method::GET, ["floors", id, "secrets"]) => named_page(
             &uri,
+            "name",
             f.secrets
                 .keys()
                 .filter(|(floor, _)| floor == *id)
@@ -190,8 +244,9 @@ async fn route(
         (Method::GET, ["revisions", id, "secret-references"]) => {
             let floor = f.revisions[*id]["floor_id"].as_str().unwrap();
             let names = ["crm-backup", "crm-token"];
-            secret_page(
+            named_page(
                 &uri,
+                "name",
                 names
                     .into_iter()
                     .map(|name| {
@@ -266,6 +321,27 @@ async fn route(
                 }
             }
             let row = rows.get_mut(*id).unwrap();
+            if *kind == "stations"
+                && patch["profiles"].as_array().is_some_and(|profiles| {
+                    profiles
+                        .iter()
+                        .any(|profile| profile["harness"] == "remote-acp")
+                })
+            {
+                if row["extensions"]
+                    .as_object()
+                    .is_some_and(|map| !map.is_empty())
+                {
+                    assert_eq!(patch["extensions"], json!({}));
+                } else {
+                    assert!(patch.get("extensions").is_none());
+                }
+                if row["setup"].is_null() {
+                    assert!(patch.get("setup").is_none());
+                } else {
+                    assert_eq!(patch.get("setup"), Some(&Value::Null));
+                }
+            }
             row.as_object_mut()
                 .unwrap()
                 .extend(patch.as_object().unwrap().clone());
@@ -843,4 +919,224 @@ fn secret_input_failures_do_not_print_values() {
         );
     }
     assert!(state.lock().unwrap().secrets.is_empty());
+}
+
+const EXTENSION_FIELDS: &str = "      extensions:
+        com.example.backup: {}
+        com.example.tickets:
+          queues: [billing, returns]
+          may: {read: true, close: false}
+          values: [{nested: [null, 12, 1.25, \"12\"]}]
+      setup: |+
+        set -e
+        test -n \"$MATARA_TOKEN\"
+
+        printf 'TICKETS_QUEUE=billing\\n' >> \"$MATARA_ENV_FILE\"
+
+";
+
+#[test]
+fn extensions_and_setup_round_trip_then_clear_in_a_remote_fork() {
+    let (url, state) = serve();
+    let dir = tempfile::tempdir().unwrap();
+    let root = floor_folder(dir.path());
+    put_file(&root, "floor.yaml", &replace_mcp_servers(EXTENSION_FIELDS));
+    let first = success(load(&url, &root, &[]));
+    let out = dir.path().join("extensions-exported");
+    export(&url, &out, None);
+    let second = success(load(&url, &out, &["--make-default"]));
+    let check_station = |revision: &Value| {
+        state
+            .lock()
+            .unwrap()
+            .stations
+            .values()
+            .find(|station| {
+                station["revision_id"] == revision["revision_id"] && station["name"] == "manager"
+            })
+            .unwrap()
+            .clone()
+    };
+    let initial = check_station(&first);
+    assert_eq!(
+        initial["extensions"],
+        json!({
+            "com.example.backup": {},
+            "com.example.tickets": {
+                "queues": ["billing", "returns"],
+                "may": {"read": true, "close": false},
+                "values": [{"nested": [null, 12, 1.25, "12"]}]
+            },
+        })
+    );
+    assert_eq!(
+        initial["setup"],
+        "set -e\ntest -n \"$MATARA_TOKEN\"\n\nprintf 'TICKETS_QUEUE=billing\\n' >> \"$MATARA_ENV_FILE\"\n\n"
+    );
+    let reloaded = check_station(&second);
+    assert_eq!(reloaded["extensions"], initial["extensions"]);
+    assert_eq!(reloaded["setup"], initial["setup"]);
+
+    let noop = replace_mcp_servers("      setup: ''\n");
+    put_file(&root, "floor.yaml", &noop);
+    let noop_revision = success(load(&url, &root, &[]));
+    assert_eq!(check_station(&noop_revision)["setup"], "");
+
+    let local_clear = replace_mcp_servers("      extensions: {}\n      setup: null\n");
+    put_file(&root, "floor.yaml", &local_clear);
+    let cleared = success(load(&url, &root, &[]));
+    assert_eq!(check_station(&cleared)["extensions"], json!({}));
+    assert!(check_station(&cleared)["setup"].is_null());
+
+    let remote = replace_mcp_servers("").replace("harness: claude-code", "harness: remote-acp");
+    put_file(&root, "floor.yaml", &remote);
+    let third = success(load(&url, &root, &["--make-default"]));
+    assert_eq!(check_station(&third)["extensions"], json!({}));
+    assert!(check_station(&third)["setup"].is_null());
+
+    let remote_out = dir.path().join("remote-exported");
+    export(&url, &remote_out, None);
+    let yaml = std::fs::read_to_string(remote_out.join("floor.yaml")).unwrap();
+    assert!(!yaml.contains("extensions:") && !yaml.contains("setup:"));
+    success(load(&url, &remote_out, &[]));
+
+    let (fresh_url, fresh_state) = serve();
+    success(load(&fresh_url, &remote_out, &[]));
+    for station in fresh_state.lock().unwrap().stations.values() {
+        assert!(station.get("extensions").is_none() && station.get("setup").is_none());
+    }
+}
+
+#[test]
+fn rejects_invalid_extensions_and_setup_before_connecting() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = floor_folder(dir.path());
+    for (fields, field, remote) in [
+        ("extensions: null", "extensions", false),
+        ("extensions: {invalid: {}}", "extensions", false),
+        ("extensions: {com.example: []}", "extensions", false),
+        (
+            "extensions: {com.example: {nested: [{true: x}]}}",
+            "extensions",
+            false,
+        ),
+        (
+            "extensions: {com.example: {nested: [.nan]}}",
+            "extensions",
+            false,
+        ),
+        ("setup: 42", "setup", false),
+        (r#"setup: "\0""#, "setup", false),
+        ("extensions: {}", "extensions", true),
+        (r#"setup: """#, "setup", true),
+    ] {
+        let mut yaml = replace_mcp_servers(&format!("      {fields}\n"));
+        if remote {
+            yaml = yaml.replace("harness: claude-code", "harness: remote-acp");
+        }
+        put_file(&root, "floor.yaml", &yaml);
+        let out = load("unusable-address", &root, &[]);
+        let error = stderr(&out);
+        assert!(
+            !out.status.success() && error.contains(&format!("Station \"manager\".{field}")),
+            "{error}"
+        );
+    }
+}
+
+#[test]
+fn extension_registry_and_status_page_with_one_time_key_output() {
+    let (url, _) = serve();
+    let dir = tempfile::tempdir().unwrap();
+    let root = floor_folder(dir.path());
+    put_file(&root, "floor.yaml", &replace_mcp_servers(EXTENSION_FIELDS));
+    let loaded = success(load(&url, &root, &[]));
+    let floor = "Product Development";
+    let revision = loaded["revision_id"].as_str().unwrap();
+    let status_text = ["floor", "extension", "status", floor, "-o", "text"];
+    let missing = matara(&url, &status_text);
+    assert!(missing.status.success(), "{}", stderr(&missing));
+    assert_eq!(
+        stdout(&missing),
+        "com.example.backup\tmissing\ncom.example.tickets\tmissing\n"
+    );
+
+    let register = [
+        "extension",
+        "register",
+        "com.example.tickets",
+        "https://tickets.example/api",
+    ];
+    let first = success(matara(&url, &register));
+    assert!(
+        first["data"]["key"]
+            .as_str()
+            .is_some_and(|key| key == "test-key-1")
+    );
+    let rotated = matara(&url, &[&register[..], &["-o", "text"]].concat());
+    assert!(rotated.status.success());
+    assert!(stdout(&rotated).ends_with("\ttest-key-2\n"));
+    success(matara(
+        &url,
+        &[
+            "extension",
+            "register",
+            "com.example.backup",
+            "http://backup.example",
+        ],
+    ));
+
+    let list = success(matara(&url, &["extension", "list"]));
+    let rows = list["data"].as_array().unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0]["identifier"], "com.example.backup");
+    assert_eq!(rows[1]["identifier"], "com.example.tickets");
+    assert!(rows.iter().all(|row| row.get("key").is_none()));
+
+    for args in [
+        &register[..],
+        &["extension", "list"],
+        &["extension", "remove", "com.example.tickets"],
+    ] {
+        let denied = matara_command(&url, args)
+            .env("MATARA_TOKEN", "mtr_reader")
+            .output()
+            .unwrap();
+        assert!(!denied.status.success() && stdout(&denied).is_empty());
+        assert!(stderr(&denied).contains("403") && !stderr(&denied).contains("test-key-in-error"));
+    }
+    let reader = success(
+        matara_command(
+            &url,
+            &[
+                "floor",
+                "extension",
+                "status",
+                loaded["floor_id"].as_str().unwrap(),
+                "--revision",
+                revision,
+            ],
+        )
+        .env("MATARA_TOKEN", "mtr_reader")
+        .output()
+        .unwrap(),
+    );
+    assert_eq!(
+        reader,
+        json!({"data": [
+            {"identifier": "com.example.backup", "registered": true},
+            {"identifier": "com.example.tickets", "registered": true}
+        ]})
+    );
+    let removed = success(matara(
+        &url,
+        &["extension", "remove", "com.example.tickets"],
+    ));
+    assert_eq!(removed["data"], rows[1]);
+    let status = matara(&url, &status_text);
+    assert!(status.status.success());
+    assert_eq!(
+        stdout(&status),
+        "com.example.backup\tregistered\ncom.example.tickets\tmissing\n"
+    );
 }

@@ -64,7 +64,7 @@ The defaults shown are the release images for CLI version `0.2.0`. Each CLI vers
 
 For extra Matara settings, put `NAME=value` lines in `matara.env` in the stack directory and run `matara docker up`. Compose reads this optional file using its env-file syntax and passes the settings to the Matara container.
 
-`matara docker up` generates a `MATARA_SECRETS_KEY` on its first run, keeps it in the stack's saved settings, and passes it to Matara. Matara encrypts Floor secrets with it and does not start without it, so it is separate from `SECRET_KEY_BASE`, which signs session cookies. A stack started before this key existed gets one on its next `up` and keeps it afterwards. To rotate it, see "Rotating MATARA_SECRETS_KEY" in the Matara README.
+`matara docker up` generates a `MATARA_SECRETS_KEY` on its first run, keeps it in the stack's saved settings, and passes it to Matara. Matara encrypts Floor secrets and Extension keys with it and does not start without it, so it is separate from `SECRET_KEY_BASE`, which signs session cookies. A stack started before this key existed gets one on its next `up` and keeps it afterwards. To rotate it, see "Rotating MATARA_SECRETS_KEY" in the Matara README.
 
 To use an existing model proxy, pass `matara docker up --model-proxy http://proxy.example.com:8317 /path/to/proxy-key`. The URL must be reachable from the runner containers. The stack records the URL and copies the key to a private file. Pass `--model-proxy` each time you start the stack with that proxy. Running `up` without it restores the built-in proxy and its saved sign-ins.
 
@@ -160,6 +160,73 @@ Load matches the Floor name in `floor.yaml` or takes a Floor ID with `--floor`. 
 Export writes to a new or empty folder and uses the Floor's default Revision unless you specify `--revision`. Skills are transferred as archives. The folder also carries the runner image when configured.
 
 Load prints `floor_id`, `floor`, `floor_created`, `revision_id` and `default` as JSON. With `-o text` it prints the Floor and Revision IDs. Export prints `floor_id`, `revision_id` and `out` as JSON, or the path with `-o text`. Progress goes to stderr.
+
+## Register an Extension and set up a Station
+
+An Extension is shared across the installation. An Owner supplies its reverse-domain identifier and an absolute HTTP(S) address with a host and optional base path. The address cannot include credentials, a query or a fragment. Registering an existing identifier replaces its address and rotates its key.
+
+```sh
+(umask 077; set -C; matara extension register com.example.tickets https://tickets.example/api -o json > tickets-registration.json)
+matara extension list -o text
+```
+
+The registration result includes the key once. Give it to the Extension service so it can verify calls from Matara. The Owner-only list and remove commands show the identifier, address and registration time. These commands and Floor Extension status accept `-o json|text`.
+
+Save this as `floors/tickets/floor.yaml`.
+
+```yaml
+floor: Tickets
+top_group:
+  name: tickets
+  root_station: clerk
+  stations:
+    - name: clerk
+      profiles:
+        - name: default
+          harness: codex
+          model: gpt-6.2-sol
+          when: Handle tickets
+          recommended: true
+      extensions:
+        com.example.tickets:
+          queues: [billing, returns]
+          may: { read: true, close: false }
+      setup: |
+        set -e
+        mkdir -p ~/.config/tickets
+        curl -fsS -H "Authorization: Bearer $MATARA_TOKEN" \
+          "$MATARA_URL/work_items/$MATARA_WORK_ITEM_ID/extensions/com.example.tickets/session" \
+          > ~/.config/tickets/session.json
+        printf 'TICKETS_SESSION_FILE=%s\n' "$HOME/.config/tickets/session.json" >> "$MATARA_ENV_FILE"
+```
+
+```sh
+matara floor load floors/tickets --make-default
+matara floor extension status Tickets -o text
+matara floor export Tickets --out floors/tickets-exported
+matara floor load floors/tickets-exported --make-default
+matara extension remove com.example.tickets
+matara floor extension status Tickets -o text
+```
+
+Floor readers can check the Default Revision or pass `--revision ID` to check another Revision of the Floor. The final status above prints `missing` and exits successfully. Loading and exporting work before registration. Submission requires all referenced Extensions to be registered. A Station with any `remote-acp` profile must omit both `extensions` and `setup`.
+
+The runner executes setup once before starting Codex or Claude Code, as the harness user in its home and working directory. The harness can read files the script creates. To pass environment variables to the harness and its shell, write assignments to the private file at `MATARA_ENV_FILE`. Only the setup script receives this path. Use one `NAME=value` assignment per line with a POSIX variable name. The first `=` separates the name from the literal value, and the last assignment to a name wins. A malformed assignment or a name beginning with `MATARA_` fails setup. Setup failure holds the Work Item before the harness starts. Authorized Work Order viewers can see the last lines of script output with `matara wo show`.
+
+The setup script and local harness shell receive these variables.
+
+| Variable | Value |
+| --- | --- |
+| `MATARA_URL` | Runner-side Matara origin without a trailing slash |
+| `MATARA_FLOOR_NAME` | Floor name |
+| `MATARA_FLOOR_ID` | Floor ID |
+| `MATARA_REVISION_ID` | Pinned Revision ID |
+| `MATARA_STATION_NAME` | Station name |
+| `MATARA_STATION_ID` | Station ID |
+| `MATARA_WORK_ORDER_ID` | Work Order ID |
+| `MATARA_WORK_ITEM_ID` | Work Item ID |
+| `MATARA_RUN` | Launch generation |
+| `MATARA_TOKEN` | Work Item bearer |
 
 ## Give a Station access to a local MCP server
 

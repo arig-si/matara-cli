@@ -100,6 +100,18 @@ pub struct Station {
         skip_serializing_if = "Option::is_none"
     )]
     pub mcp_servers: Option<Yaml>,
+    #[serde(
+        default,
+        deserialize_with = "present_yaml",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub extensions: Option<Yaml>,
+    #[serde(
+        default,
+        deserialize_with = "present_yaml",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub setup: Option<Yaml>,
 }
 
 fn present_yaml<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Yaml>, D::Error> {
@@ -346,10 +358,73 @@ fn read_station(
         s.job = read_text(&dir.join("job.md"), &format!("{rel}/job.md"), problems);
     }
     validate_mcp_servers(s, problems);
+    validate_extensions_and_setup(s, problems);
     for k in &s.skills {
         if !skills.contains(k.as_str()) {
             problems.push(format!("{at}.skills: {k:?} has no folder skills/{k}/"));
         }
+    }
+}
+
+pub fn is_extension_identifier(identifier: &str) -> bool {
+    let alphanumeric = |byte: u8| byte.is_ascii_lowercase() || byte.is_ascii_digit();
+    identifier.len() <= 253
+        && identifier.contains('.')
+        && identifier.split('.').all(|label| {
+            let bytes = label.as_bytes();
+            bytes.len() <= 63
+                && bytes.first().copied().is_some_and(alphanumeric)
+                && bytes.last().copied().is_some_and(alphanumeric)
+                && bytes.iter().all(|&byte| alphanumeric(byte) || byte == b'-')
+        })
+}
+
+fn is_json_data(value: &Yaml) -> bool {
+    match value {
+        Yaml::Mapping(map) => map
+            .iter()
+            .all(|(key, value)| key.is_string() && is_json_data(value)),
+        Yaml::Sequence(values) => values.iter().all(is_json_data),
+        Yaml::Number(number) => number.as_f64().is_some_and(f64::is_finite),
+        Yaml::Tagged(_) => false,
+        _ => true,
+    }
+}
+
+fn validate_extensions_and_setup(station: &mut Station, problems: &mut Vec<String>) {
+    let remote = station.profiles.iter().any(|p| p.harness == "remote-acp");
+    let name = &station.name;
+    match &station.extensions {
+        None => {}
+        Some(_) if remote => problems.push(format!(
+            "Station {name:?}.extensions: omit this field when a Profile uses remote-acp"
+        )),
+        Some(Yaml::Mapping(map)) if map.is_empty() => station.extensions = None,
+        Some(Yaml::Mapping(map)) => {
+            for (key, value) in map {
+                match key.as_str().filter(|key| is_extension_identifier(key)) {
+                    Some(key) if !value.is_mapping() || !is_json_data(value) => problems.push(
+                        format!("Station {name:?}.extensions: {key} must have a JSON object with string keys"),
+                    ),
+                    None => problems.push(format!(
+                        "Station {name:?}.extensions: expected a reverse-domain identifier"
+                    )),
+                    _ => {}
+                }
+            }
+        }
+        Some(_) => problems.push(format!("Station {name:?}.extensions: expected a mapping")),
+    }
+    match &station.setup {
+        None => {}
+        Some(_) if remote => problems.push(format!(
+            "Station {name:?}.setup: omit this field when a Profile uses remote-acp"
+        )),
+        Some(Yaml::Null) => station.setup = None,
+        Some(Yaml::String(script)) if !script.contains('\0') => {}
+        Some(_) => problems.push(format!(
+            "Station {name:?}.setup: expected a string without NUL, or null"
+        )),
     }
 }
 
@@ -698,6 +773,21 @@ fn opt_text(v: &Value, k: &str) -> Option<String> {
     v.get(k).and_then(Value::as_str).map(str::to_owned)
 }
 
+fn remote_extensions(station: &Value) -> Result<Option<Yaml>, String> {
+    station
+        .get("extensions")
+        .filter(|value| !value.as_object().is_some_and(Map::is_empty))
+        // JSON flow syntax preserves string keys and lets YAML parse numbers as scalars.
+        .map(|value| serde_norway::from_str(&value.to_string()))
+        .transpose()
+        .map_err(|_| {
+            format!(
+                "Station {:?}.extensions: invalid value",
+                text(station, "name")
+            )
+        })
+}
+
 /// Assemble a definition from the Revision, its paged topology and its unpacked Skills.
 pub fn from_remote(
     floor_name: &str,
@@ -760,9 +850,21 @@ pub fn from_remote(
                 })
                 .unwrap_or_default(),
             mcp_servers,
+            extensions: remote_extensions(s)?,
+            setup: match s.get("setup") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(script)) => Some(Yaml::String(script.clone())),
+                Some(_) => {
+                    return Err(format!(
+                        "Station {:?}.setup: invalid value",
+                        text(s, "name")
+                    ));
+                }
+            },
         };
         let mut problems = Vec::new();
         validate_mcp_servers(&mut station, &mut problems);
+        validate_extensions_and_setup(&mut station, &mut problems);
         if !problems.is_empty() {
             return Err(problems.join("\n"));
         }
@@ -924,6 +1026,12 @@ pub fn diff(want: &FloorDef, got: &FloorDef) -> Vec<String> {
                     &a.profiles,
                     &b.profiles,
                 );
+                if a.extensions != b.extensions {
+                    out.push(format!("station {n}.extensions: declarations differ"));
+                }
+                if a.setup != b.setup {
+                    out.push(format!("station {n}.setup: scripts differ"));
+                }
                 if a.mcp_servers != b.mcp_servers {
                     out.push(format!("station {n}.mcp_servers: declarations differ"));
                 }

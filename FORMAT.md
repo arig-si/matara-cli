@@ -46,6 +46,8 @@ A Root Station sends to the other Stations in its own group and the Root Station
 | `profiles` | list of profiles | Run profiles in order. A non-empty list has exactly one recommended profile. |
 | `skills` | list of Keys | Names of Skill folders in the Revision. At most 100 distinct names. |
 | `mcp_servers` | list of HTTP MCP servers | Shared by the Station's Codex and Claude Code profiles. Defaults to an empty list. |
+| `extensions` | map of Extension identifiers to objects | Opaque Station data passed to each named Extension. Defaults to an empty map. |
+| `setup` | string or null | Shell script run before the Station's local harness starts. A null or omitted value means no script. An empty string declares a no-op script. |
 
 A Station's `prompt.md` can hold up to 10,000 characters. Its `job.md` can hold up to 500.
 
@@ -61,6 +63,33 @@ A Station's `prompt.md` can hold up to 10,000 characters. Its `job.md` can hold 
 | `when` | string | Required guidance for the Station choosing the profile, up to 500 characters. |
 | `cost_hint` | string | Optional cost guidance, up to 200 characters. |
 | `recommended` | boolean | Used when nobody specifies a profile. Defaults to false. |
+
+## Extensions and Station setup
+
+An Extension identifier is a lowercase reverse-domain name such as `com.example.tickets`. Use at least two dot-separated labels of 1 to 63 ASCII characters, with at most 253 bytes total. Each label starts and ends with a lowercase letter or digit and can contain hyphens inside it.
+
+Each Extension's data is an object with string keys. It can contain nested objects, arrays, strings, numbers, booleans and null. Matara preserves these values and passes them to the Extension. The setup script is UTF-8 text without NUL. YAML block strings preserve the script's line breaks according to their chomping indicator.
+
+In a Station entry under `stations`, add these fields.
+
+```yaml
+- name: clerk
+  extensions:
+    com.example.tickets:
+      queues: [billing, returns]
+      may: { read: true, close: false }
+  setup: |
+    set -e
+    mkdir -p ~/.config/tickets
+    curl -fsS -H "Authorization: Bearer $MATARA_TOKEN" \
+      "$MATARA_URL/work_items/$MATARA_WORK_ITEM_ID/extensions/com.example.tickets/session" \
+      > ~/.config/tickets/session.json
+    printf 'TICKETS_SESSION_FILE=%s\n' "$HOME/.config/tickets/session.json" >> "$MATARA_ENV_FILE"
+```
+
+Both fields work with Codex and Claude Code. The setup script can write `NAME=value` assignments to `MATARA_ENV_FILE` to pass variables to the harness and its shell. Omit both keys entirely when any profile uses `remote-acp`, including when the map would be empty or the script null. On load, dropping fields from a Station clears declarations inherited from the base Revision. On a local Station, `extensions: {}` and `setup: null` also clear them.
+
+A Floor can load before its Extensions are registered. Use `matara floor extension status FLOOR [--revision ID]` to see registered and missing identifiers. Matara refuses Work Order submission if the selected Revision names a missing Extension. See the registry commands and setup environment in the CLI README. [README.md](README.md#register-an-extension-and-set-up-a-station)
 
 ## HTTP MCP servers and Floor secrets
 

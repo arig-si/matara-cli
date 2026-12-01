@@ -83,6 +83,11 @@ pub enum Command {
         #[command(subcommand)]
         command: WorkOrderCommand,
     },
+    /// Manage the installation-wide Extension registry (Owner only)
+    Extension {
+        #[command(subcommand)]
+        command: ExtensionCommand,
+    },
     /// Floors: load a Revision from a folder, or save one as a folder
     #[command(subcommand_required = true)]
     Floor {
@@ -99,10 +104,45 @@ pub enum FloorCommand {
     /// Save a Revision of a Floor as a folder
     #[command(after_help = EXPORT_HELP)]
     Export(ExportArgs),
+    /// Check which Extensions a Revision uses
+    Extension {
+        #[command(subcommand)]
+        command: FloorExtensionCommand,
+    },
     /// Manage Floor secrets and check named references
     Secret {
         #[command(subcommand)]
         command: SecretCommand,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum ExtensionCommand {
+    /// Register an Extension or replace it and issue a fresh key
+    Register {
+        #[arg(value_name = "IDENTIFIER")]
+        identifier: String,
+        #[arg(value_name = "ADDRESS")]
+        address: String,
+    },
+    /// List registered Extensions
+    List,
+    /// Remove a registered Extension
+    Remove {
+        #[arg(value_name = "IDENTIFIER")]
+        identifier: String,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum FloorExtensionCommand {
+    /// Show registered and missing Extensions for a Revision
+    Status {
+        #[arg(value_name = "FLOOR")]
+        floor: String,
+        /// Check this Revision ID [default: the Floor's Default Revision]
+        #[arg(long, value_name = "ID")]
+        revision: Option<String>,
     },
 }
 
