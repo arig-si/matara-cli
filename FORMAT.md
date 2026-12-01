@@ -23,8 +23,42 @@ A Key starts with a lowercase ASCII letter and contains only lowercase ASCII let
 | `floor` | string | Required Floor name. |
 | `handoff_rounds` | nonnegative integer | Maximum push backs in handoff. Defaults to 5. |
 | `load_on_start` | list of Keys | Skill names in startup order. A run loads the names that are also in its Station's Skills. At most 25 distinct names. Defaults to an empty list. |
-| `runtime.docker.image` | string | Runner image used by matara-docker. Omit this to use the runtime's default image. |
+| `runtime.docker.image` | string | Docker image supplying the tools and userland for this Revision's Stations. Omit it or leave it blank to use the runtime's default Station image. |
 | `top_group` | group | Required top Station Group. Its name is set when the Floor is created. |
+
+### Docker Station image
+
+Build a custom image with the tools your Stations need for their work. The installed Matara release supplies the Runner, the Codex and Claude Code adapters, and their private Node runtime through a read-only mount at `/opt/matara`. Matara ignores any Runner or adapter copies baked into older Station images and disables the image's healthcheck. Station commands still use the image's tools on its `PATH`.
+
+Matara starts the Runner itself, so the image's `ENTRYPOINT` and `CMD` do not run. Move any initialization or service startup they performed into the Station's setup script (`setup`). Matara mounts volumes at `/home/matarunner` and `/work`, hiding any files the image stores in those directories.
+
+Omit the image to use the installed release's `matarunner` image. It includes Git and Git LFS, common shell and build tools, mise-managed Node, Python, Rust and uv, and Playwright with Chromium. A custom image supplies its own project tools. Updating Matara supplies the new Runner and adapters to the next container creation, without rebuilding your custom image. Healthy running containers keep their current payload.
+
+A minimal Dockerfile for a custom Station image uses Debian stable slim and Git. This example explicitly installs the public CA bundle for HTTPS.
+
+```dockerfile
+FROM debian:stable-slim
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends git ca-certificates \
+ && rm -rf /var/lib/apt/lists/*
+```
+
+Build it as `my-station:latest` in the runtime's Docker daemon, or publish it to a registry the runtime can pull from, then reference it in `floor.yaml`.
+
+```yaml
+runtime:
+  docker:
+    image: my-station:latest
+```
+
+- Use Linux on the same architecture as the release payload (`amd64` or `arm64`). Use a Debian-stable-compatible glibc userland with its platform loader, `libstdc++.so.6` and `libgcc_s.so.1`. Stock Alpine uses musl and is incompatible with this release. Choose a supported glibc image for the Station if your project normally targets Alpine.
+- Provide an executable `/bin/sh`, working Git on `PATH`, and a `/tmp` writable by UID/GID `1000:1000`.
+- The runtime uses numeric UID/GID `1000:1000` regardless of the image's default user and sets `HOME=/home/matarunner`. It starts in `/work` and prepares writable item volumes for both directories, preserving their contents on retry or replacement. Give any other paths your tools need permissions for that numeric identity. If your tools look up the user by UID, make sure the identity resolves to an account. Keep an executable shell for tools that use `SHELL`. Git uses an existing author identity when configured and otherwise gets the fallback `Matara Agent <agent@matara.invalid>`.
+- Configure the Station's trust store for any HTTPS Git servers, Matara endpoints or model proxy endpoints it connects to through that store. Install any private CA roots those connections need. The preflight runs offline. HTTPS trust and reachability are checked when a connection is made, and an HTTP-only installation has no CA-file requirement.
+
+The runtime reuses a locally available image and pulls it when missing. If you publish new content under an existing tag, refresh that tag in the runtime's Docker daemon or use a new tag in a Revision.
+
+Before starting a Station, the runtime checks the image platform, shell, Git, the libraries needed to start the private Node runtime, and temporary-file access. A confirmed image incompatibility, including a confirmed failure to execute the Runner, holds the Work Item immediately with a specific reason in `matara wo show` and `matara wo show --watch`. Correct the image and explicitly retry to run the checks again. Pull failures, missing or damaged payloads, mount failures, probe timeouts, and other Docker errors follow the runtime's normal infrastructure retry or backoff.
 
 ## Groups and Stations
 

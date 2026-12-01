@@ -76,6 +76,7 @@ fn shows_a_setup_failure_as_held_with_its_exact_authorized_tail() {
         "{text}"
     );
     assert!(!text.contains("starting"), "{text}");
+    assert!(!text.contains("matara wo retry"), "{text}");
     let watch = run(&["show", "held", "--watch", "-o", "text"]);
     assert!(watch.contains(&text), "{watch}");
     assert!(watch.contains("Stopped watching:"), "{watch}");
@@ -114,6 +115,89 @@ fn shows_a_setup_failure_as_held_with_its_exact_authorized_tail() {
     assert_eq!(list["work_orders"][0]["state"], "held");
     assert_eq!(list["work_orders"][1]["state"], "in_handoff");
     assert_eq!(list["work_orders"][2]["state"], "accepted");
+}
+
+#[test]
+fn shows_image_rejection_reasons_and_item_retry_commands_in_show_and_watch() {
+    const REASON: &str = "The Station image cannot execute /bin/sh.";
+    const CHILD_REASON: &str = "The Station image does not have Git.";
+    let url = server(|method, uri, _| {
+        assert_eq!(method, "GET");
+        match uri {
+            "/rest/v1/orders/order" => ok(json!({
+                "id": "order", "root_item_id": "root", "title": "Prepare tools",
+                "state": "in_work", "floor_id": "floor", "revision_id": "rev"
+            })),
+            "/rest/v1/orders/order/items?limit=100" => ok(json!([{
+                "id": "root", "station_id": "build", "title": "Prepare tools", "state": "in_work",
+                "held_kind": "image_incompatible", "held_detail": REASON,
+                "wanted": {"value": "idle", "reason": "held_image_incompatible", "detail": REASON},
+                "actual": {"value": "image_incompatible", "run": 1, "reason": REASON, "crashes": 0}
+            }, {
+                "id": "child", "parent_id": "root", "station_id": "build",
+                "title": "Build with custom tools", "state": "in_work",
+                "held_kind": "image_incompatible", "held_detail": CHILD_REASON,
+                "wanted": {"value": "idle", "reason": "held_image_incompatible", "detail": CHILD_REASON}
+            }])),
+            "/rest/v1/revisions/rev/stations?limit=100" => {
+                ok(json!([{"id": "build", "name": "build"}]))
+            }
+            _ if uri.contains("/floors?")
+                || uri.contains("/revisions?")
+                || uri.contains("/questions?")
+                || uri.contains("/approval-requests?")
+                || uri.contains("/history?") =>
+            {
+                ok(json!([]))
+            }
+            _ => panic!("unexpected {uri}"),
+        }
+    });
+
+    for args in [
+        ["show", "order", "-o", "text"].as_slice(),
+        &["show", "order", "--watch", "-o", "text"],
+    ] {
+        let output = matara(&url, args).output().unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let text = String::from_utf8(output.stdout).unwrap();
+        assert!(text.contains("State   Being worked on\n"), "{text}");
+        assert!(
+            text.contains(&format!("its Station image is incompatible ({REASON})")),
+            "{text}"
+        );
+        assert!(
+            text.contains(&format!(
+                "its Station image is incompatible ({CHILD_REASON})"
+            )),
+            "{text}"
+        );
+        let commands: Vec<_> = text
+            .lines()
+            .map(str::trim)
+            .filter(|line| line.starts_with("matara wo retry "))
+            .collect();
+        assert_eq!(commands, ["matara wo retry root", "matara wo retry child"]);
+    }
+
+    let output = matara(&url, &["show", "order", "-o", "json"])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let child = &report["trouble"][1];
+    assert_eq!(
+        *child,
+        json!({
+            "item": "Build with custom tools",
+            "station": "build",
+            "what": format!("held, nobody runs it: its Station image is incompatible ({CHILD_REASON}). An explicit retry, amend, reject or cancel by the Station that ordered it clears the hold; the Floor Manager does that, or the API.")
+        })
+    );
 }
 
 #[test]
