@@ -14,10 +14,10 @@ use crate::{
 };
 
 #[derive(Deserialize, Serialize)]
-struct Metadata {
-    identifier: String,
-    address: String,
-    registered_at: String,
+pub(crate) struct Metadata {
+    pub identifier: String,
+    pub address: String,
+    pub registered_at: String,
 }
 
 impl Metadata {
@@ -32,10 +32,10 @@ impl Metadata {
 }
 
 #[derive(Deserialize, Serialize)]
-struct Registration {
+pub(crate) struct Registration {
     #[serde(flatten)]
-    metadata: Metadata,
-    key: String,
+    pub metadata: Metadata,
+    pub key: String,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -50,16 +50,14 @@ pub fn run(client: &Client, command: &ExtensionCommand, output: Output) -> Resul
             identifier,
             address,
         } => {
-            let path = registry_path(identifier)?;
-            let body = json!({ "address": address });
-            let row: Registration = write(client, Method::PUT, &path, Some(&body), "register")?;
+            let row = register(client, identifier, address)?;
             match output {
                 Output::Json => println!("{}", json!({ "data": row })),
                 Output::Text => println!("{}\t{}", row.metadata.text(), printable(&row.key)),
             }
         }
         ExtensionCommand::List => {
-            let rows: Vec<Metadata> = list(client, "/extensions", "list")?;
+            let rows = registrations(client)?;
             match output {
                 Output::Json => println!("{}", json!({ "data": rows })),
                 Output::Text => rows.iter().for_each(|row| println!("{}", row.text())),
@@ -120,6 +118,29 @@ pub fn status(
         }
     }
     Ok(())
+}
+
+pub(crate) fn registrations(client: &Client) -> Result<Vec<Metadata>, String> {
+    list(client, "/extensions", "list")
+}
+
+pub(crate) fn register(
+    client: &Client,
+    identifier: &str,
+    address: &str,
+) -> Result<Registration, String> {
+    let path = registry_path(identifier)?;
+    let body = json!({ "address": address });
+    write(client, Method::PUT, &path, Some(&body), "register")
+}
+
+pub(crate) fn remove_if_present(client: &Client, identifier: &str) -> Result<(), String> {
+    let path = registry_path(identifier)?;
+    match client.write(Method::DELETE, &path, None) {
+        Ok(_) => Ok(()),
+        Err(Error::Refused(problem)) if problem.status == 404 => Ok(()),
+        Err(error) => Err(extension_error("remove", error)),
+    }
 }
 
 fn registry_path(identifier: &str) -> Result<String, String> {
