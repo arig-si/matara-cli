@@ -45,6 +45,7 @@ A Root Station sends to the other Stations in its own group and the Root Station
 | `title` | string | Optional display name, up to 200 characters. |
 | `profiles` | list of profiles | Run profiles in order. A non-empty list has exactly one recommended profile. |
 | `skills` | list of Keys | Names of Skill folders in the Revision. At most 100 distinct names. |
+| `mcp_servers` | list of HTTP MCP servers | Shared by the Station's Codex and Claude Code profiles. Defaults to an empty list. |
 
 A Station's `prompt.md` can hold up to 10,000 characters. Its `job.md` can hold up to 500.
 
@@ -54,12 +55,66 @@ A Station's `prompt.md` can hold up to 10,000 characters. Its `job.md` can hold 
 |---|---|---|
 | `name` | Key | Required and unique in this Station. |
 | `harness` | string | Required, up to 64 characters. The runner supports `codex`, `claude-code` (also `claude_code`), and `remote-acp`. |
-| `harness_settings` | object | Settings interpreted by the harness. Defaults to `{}`, up to 64 KiB as JSON. Codex accepts `fast`. Claude Code accepts `settings_json` and `subagents`. |
+| `harness_settings` | object | Settings interpreted by the harness. Defaults to `{}`, up to 64 KiB as JSON. Codex accepts `fast` and `mcp_approvals`. Claude Code accepts `settings_json` and `subagents`. |
 | `model` | string | Required model name, up to 200 characters. |
 | `effort` | string | Optional effort level, up to 32 characters. |
 | `when` | string | Required guidance for the Station choosing the profile, up to 500 characters. |
 | `cost_hint` | string | Optional cost guidance, up to 200 characters. |
 | `recommended` | boolean | Used when nobody specifies a profile. Defaults to false. |
+
+## HTTP MCP servers and Floor secrets
+
+Each `mcp_servers` entry has a `name`, a `url`, and optional `headers`. The name is a Key, unique in the Station. The name `matara` is reserved. Use an absolute HTTP or HTTPS URL with a host and optional path and query. Userinfo and fragments are invalid. Server order follows the list.
+
+Header names are case-insensitive HTTP field names. Proxy-controlled fields such as `Host`, `Content-Length`, `Connection`, `Mcp-Session-Id` and `MCP-Protocol-Version` are reserved. Each header value is a literal string or a mapping with one `secret` Key. A secret holds the entire header value. Literal header values and stored secrets use ASCII. Control characters and leading or trailing spaces or tabs are invalid. An internal tab is allowed. The `headers` map defaults to empty.
+
+Codex and Claude Code (`claude_code` or `claude-code`) support these declarations. Omit `mcp_servers` altogether on a Station with any `remote-acp` profile. A Codex profile can put per-server approvals under `harness_settings.mcp_approvals`, keyed by a declared server name. Set `default_tools_approval_mode` on the server or `tools.TOOL.approval_mode` on a specific tool. Native modes are `auto`, `writes`, `prompt` and `approve`. Matara's built-in server is always allowed.
+
+Save this as `floors/crm/floor.yaml`.
+
+```yaml
+floor: CRM
+top_group:
+  name: crm
+  root_station: sales
+  stations:
+    - name: sales
+      mcp_servers:
+        - name: crm
+          url: http://host.docker.internal:8787/mcp
+          headers:
+            Authorization: { secret: crm-token }
+            X-Tenant: acme
+      profiles:
+        - name: codex
+          harness: codex
+          model: gpt-6.2-sol
+          when: Use Codex
+          recommended: true
+        - name: claude
+          harness: claude_code
+          model: claude-sonnet-4-6
+          when: Use Claude Code
+```
+
+Start the stack with `matara docker up` and run the CRM MCP server on host port 8787. On macOS, Docker Desktop supplies `host.docker.internal`. On native Linux, the generated Compose file maps it to `host-gateway` for the Matara service. Bind the CRM listener to the host gateway address or another interface reachable from the Docker bridge, such as `0.0.0.0`. Native Linux loopback alone is insufficient.
+
+Put a request to call the CRM `lookup` tool in `crm-check.md`. As a Floor Owner, supply the full Authorization value including `Bearer ` in a private file, or via `printf %s "$CRM_AUTHORIZATION" | matara floor secret set CRM crm-token --stdin`. A secret must hold 1 to 8192 bytes. The CLI sends ASCII input without trimming, so omit a trailing newline. Run `set` again to replace the value.
+
+```sh
+matara floor load floors/crm --make-default
+matara floor secret status CRM -o text
+matara floor secret set CRM crm-token --file ./crm-header.txt
+matara floor secret list CRM -o text
+matara floor secret status CRM -o text
+matara wo create crm-check.md --floor CRM --profile codex --budget 2.00 --yes
+matara wo create crm-check.md --floor CRM --profile claude --budget 2.00 --yes
+matara floor export CRM --out floors/crm-exported
+matara floor secret delete CRM crm-token
+matara floor secret status CRM -o text
+```
+
+Exports carry the literals and references from the definition. Secret values are stored separately on the Floor, and Matara resolves the references when forwarding calls. Load can succeed with missing references. Matara requires every referenced secret to be set for a new Work Order, and `status` shows which ones are missing on the Default Revision or on the same Floor's `--revision ID`.
 
 ## Skills
 

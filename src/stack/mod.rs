@@ -336,7 +336,13 @@ fn write_files(dir: &Path, a: &UpArgs, port: u16, s: &mut Settings) -> Result<()
             )
         };
     s.save(dir)?;
+    let extra_hosts = if cfg!(target_os = "linux") {
+        "    extra_hosts:\n      - \"host.docker.internal:host-gateway\""
+    } else {
+        ""
+    };
     let compose = COMPOSE
+        .replace("{{MATARA_EXTRA_HOSTS}}", extra_hosts)
         .replace("{{PROXY_SERVICE}}", proxy_service)
         .replace("{{PROXY_VOLUME}}", proxy_volume)
         .replace("{{PROXY_KEY_FILE}}", proxy_key_file)

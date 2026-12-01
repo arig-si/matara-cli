@@ -8,6 +8,7 @@ use std::{
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
+use serde_norway::Value as Yaml;
 
 use crate::archive::{self, Entry, Files, ignorable};
 
@@ -92,6 +93,17 @@ pub struct Station {
     pub profiles: Vec<Profile>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub skills: Vec<String>,
+    // Preserve presence through preflight so remote-acp also rejects an explicit empty list.
+    #[serde(
+        default,
+        deserialize_with = "present_yaml",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub mcp_servers: Option<Yaml>,
+}
+
+fn present_yaml<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Yaml>, D::Error> {
+    Yaml::deserialize(d).map(Some)
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -333,9 +345,158 @@ fn read_station(
         );
         s.job = read_text(&dir.join("job.md"), &format!("{rel}/job.md"), problems);
     }
+    validate_mcp_servers(s, problems);
     for k in &s.skills {
         if !skills.contains(k.as_str()) {
             problems.push(format!("{at}.skills: {k:?} has no folder skills/{k}/"));
+        }
+    }
+}
+
+fn validate_mcp_servers(station: &mut Station, problems: &mut Vec<String>) {
+    let Some(servers) = &mut station.mcp_servers else {
+        return;
+    };
+    let at = format!("Station {:?}.mcp_servers", station.name);
+    if station.profiles.iter().any(|p| p.harness == "remote-acp") {
+        problems.push(format!(
+            "{at}: omit this field when a Profile uses remote-acp"
+        ));
+        return;
+    }
+    let Yaml::Sequence(servers) = servers else {
+        problems.push(format!("{at}: expected a list of server declarations"));
+        return;
+    };
+    if servers.is_empty() {
+        station.mcp_servers = None;
+        return;
+    }
+    if station
+        .profiles
+        .iter()
+        .any(|p| !matches!(p.harness.as_str(), "codex" | "claude-code" | "claude_code"))
+    {
+        problems.push(format!("{at}: requires Codex or Claude Code Profiles"));
+    }
+
+    let mut names = BTreeSet::new();
+    for (i, server) in servers.iter_mut().enumerate() {
+        let at = format!("{at}[{i}]");
+        let Yaml::Mapping(server) = server else {
+            problems.push(format!("{at}: expected a mapping"));
+            continue;
+        };
+        if server
+            .keys()
+            .any(|k| !matches!(yaml_str(k), Some("name" | "url" | "headers")))
+        {
+            problems.push(format!("{at}: expected only name, url and headers"));
+        }
+        match server.get("name").and_then(yaml_str) {
+            Some(name) if is_key(name) && name != "matara" => {
+                if !names.insert(name.to_owned()) {
+                    problems.push(format!("{at}.name: duplicate server name"));
+                }
+            }
+            _ => problems.push(format!("{at}.name: expected a Key other than matara")),
+        }
+        if !server
+            .get("url")
+            .and_then(yaml_str)
+            .is_some_and(valid_mcp_url)
+        {
+            problems.push(format!(
+                "{at}.url: expected an absolute HTTP(S) URL without userinfo or a fragment"
+            ));
+        }
+        match server.get("headers") {
+            None => {
+                server.insert(Yaml::from("headers"), Yaml::Mapping(Default::default()));
+            }
+            Some(headers) => validate_mcp_headers(headers, &format!("{at}.headers"), problems),
+        }
+    }
+}
+
+fn yaml_str(value: &Yaml) -> Option<&str> {
+    match value {
+        Yaml::String(text) => Some(text),
+        _ => None,
+    }
+}
+
+fn valid_mcp_url(value: &str) -> bool {
+    if value
+        .chars()
+        .any(|c| c.is_ascii_whitespace() || c.is_control() || c == '\\')
+    {
+        return false;
+    }
+    let Some((_, rest)) = value.split_once("://") else {
+        return false;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    !authority.is_empty()
+        && !authority.contains('@')
+        && reqwest::Url::parse(value).is_ok_and(|url| {
+            matches!(url.scheme(), "http" | "https") && url.has_host() && url.fragment().is_none()
+        })
+}
+
+fn validate_mcp_headers(headers: &Yaml, at: &str, problems: &mut Vec<String>) {
+    let Yaml::Mapping(headers) = headers else {
+        problems.push(format!("{at}: expected a mapping"));
+        return;
+    };
+    let mut names = BTreeSet::new();
+    for (name, value) in headers {
+        let Some(name) = yaml_str(name)
+            .filter(|name| reqwest::header::HeaderName::from_bytes(name.as_bytes()).is_ok())
+        else {
+            problems.push(format!("{at}: expected an HTTP header name"));
+            continue;
+        };
+        let field = format!("{at}.{name}");
+        let lower = name.to_ascii_lowercase();
+        if matches!(
+            lower.as_str(),
+            "host"
+                | "content-length"
+                | "transfer-encoding"
+                | "connection"
+                | "keep-alive"
+                | "proxy-connection"
+                | "proxy-authenticate"
+                | "proxy-authorization"
+                | "te"
+                | "trailer"
+                | "upgrade"
+                | "mcp-session-id"
+                | "mcp-protocol-version"
+        ) {
+            problems.push(format!("{field}: controlled by the MCP proxy"));
+        }
+        if !names.insert(lower) {
+            problems.push(format!("{field}: duplicate header name"));
+        }
+        let valid = match value {
+            Yaml::String(text) => {
+                text.is_ascii()
+                    && !text.starts_with([' ', '\t'])
+                    && !text.ends_with([' ', '\t'])
+                    && text.bytes().all(|b| !b.is_ascii_control() || b == b'\t')
+            }
+            Yaml::Mapping(reference) if reference.len() == 1 => reference
+                .get("secret")
+                .and_then(yaml_str)
+                .is_some_and(is_key),
+            _ => false,
+        };
+        if !valid {
+            problems.push(format!(
+                "{field}: expected a single-line ASCII HTTP header value or {{secret: KEY}}"
+            ));
         }
     }
 }
@@ -571,7 +732,18 @@ pub fn from_remote(
                 )
             })?
             .unwrap_or_default();
-        st_of.entry(text(s, "group_id")).or_default().push(Station {
+        let mcp_servers = s
+            .get("mcp_servers")
+            .filter(|value| !value.as_array().is_some_and(Vec::is_empty))
+            .map(serde_norway::to_value)
+            .transpose()
+            .map_err(|_| {
+                format!(
+                    "Station {:?}.mcp_servers: invalid declaration",
+                    text(s, "name")
+                )
+            })?;
+        let mut station = Station {
             name: text(s, "name"),
             position: s["position"].as_i64().unwrap_or(0),
             title: opt_text(s, "title"),
@@ -587,7 +759,14 @@ pub fn from_remote(
                         .collect()
                 })
                 .unwrap_or_default(),
-        });
+            mcp_servers,
+        };
+        let mut problems = Vec::new();
+        validate_mcp_servers(&mut station, &mut problems);
+        if !problems.is_empty() {
+            return Err(problems.join("\n"));
+        }
+        st_of.entry(text(s, "group_id")).or_default().push(station);
     }
     let mut kids: BTreeMap<String, Vec<&Value>> = BTreeMap::new();
     for g in groups {
@@ -745,6 +924,9 @@ pub fn diff(want: &FloorDef, got: &FloorDef) -> Vec<String> {
                     &a.profiles,
                     &b.profiles,
                 );
+                if a.mcp_servers != b.mcp_servers {
+                    out.push(format!("station {n}.mcp_servers: declarations differ"));
+                }
                 cmp(
                     &mut out,
                     format!("station {n}.skills"),

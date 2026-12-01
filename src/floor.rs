@@ -37,7 +37,7 @@ fn list(client: &Client, path: &str) -> Result<Vec<Value>, String> {
     client.list(path).map_err(|e| format!("GET {path}: {e}"))
 }
 
-fn revision(client: &Client, floor_id: &str, id: &str) -> Result<Option<Value>, String> {
+pub(crate) fn revision(client: &Client, floor_id: &str, id: &str) -> Result<Option<Value>, String> {
     Ok(list(client, &format!("/floors/{floor_id}/revisions"))?
         .into_iter()
         .find(|revision| revision["id"] == id))
@@ -381,6 +381,7 @@ fn station_fields(s: &floor_def::Station) -> Value {
         "job": s.job,
         "prompt": s.prompt,
         "profiles": s.profiles,
+        "mcp_servers": s.mcp_servers.as_ref().map_or_else(|| json!([]), |servers| json!(servers)),
         "skills": s.skills,
         "position": s.position,
     })

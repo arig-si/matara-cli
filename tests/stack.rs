@@ -146,6 +146,19 @@ fn up_saves_the_token_privately_and_twice_changes_nothing() {
     );
     assert_eq!(mode(&saved), 0o600);
     let local = home.join(".matara/docker");
+    let compose = std::fs::read_to_string(local.join("compose.yaml")).unwrap();
+    let yaml: serde_norway::Value = serde_norway::from_str(&compose).unwrap();
+    let services = yaml["services"].as_mapping().unwrap();
+    for (name, service) in services {
+        if cfg!(target_os = "linux") && name.as_str() == Some("matara") {
+            assert_eq!(
+                service["extra_hosts"][0].as_str(),
+                Some("host.docker.internal:host-gateway")
+            );
+        } else {
+            assert!(service.get("extra_hosts").is_none());
+        }
+    }
     assert_eq!(mode(&local), 0o700);
     assert_eq!(mode(&local.join("docker.env")), 0o600);
     assert!(

@@ -99,6 +99,51 @@ pub enum FloorCommand {
     /// Save a Revision of a Floor as a folder
     #[command(after_help = EXPORT_HELP)]
     Export(ExportArgs),
+    /// Manage Floor secrets and check named references
+    Secret {
+        #[command(subcommand)]
+        command: SecretCommand,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum SecretCommand {
+    /// List stored secret names and timestamps
+    List {
+        #[arg(value_name = "FLOOR")]
+        floor: String,
+    },
+    /// Set or replace a secret from a file or piped standard input
+    Set {
+        #[arg(value_name = "FLOOR")]
+        floor: String,
+        #[arg(value_name = "NAME")]
+        name: String,
+        #[arg(
+            long,
+            value_name = "PATH",
+            required_unless_present = "stdin",
+            conflicts_with = "stdin"
+        )]
+        file: Option<PathBuf>,
+        #[arg(long)]
+        stdin: bool,
+    },
+    /// Delete a stored secret
+    Delete {
+        #[arg(value_name = "FLOOR")]
+        floor: String,
+        #[arg(value_name = "NAME")]
+        name: String,
+    },
+    /// Check which secret names used in a Revision are set
+    Status {
+        #[arg(value_name = "FLOOR")]
+        floor: String,
+        /// Check this Revision ID [default: the Floor's Default Revision]
+        #[arg(long, value_name = "ID")]
+        revision: Option<String>,
+    },
 }
 
 const LOAD_HELP: &str = "\
