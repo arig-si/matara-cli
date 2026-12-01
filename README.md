@@ -1,5 +1,7 @@
 # matara-cli
 
+> Found a bug or have an idea for this component? Open an issue in [arig-si/matara-ce](https://github.com/arig-si/matara-ce/issues). This repository does not take issues; report security problems privately through its Security tab.
+
 [Install the `matara` command](#install), then run `matara docker up` to start a local Matara stack. See the [quickstart](https://arig-si.github.io/getting-started/quickstart/) for the full walk-through.
 
 Already have a Matara running? See [Connect to an existing Matara](#connect-to-an-existing-matara).
