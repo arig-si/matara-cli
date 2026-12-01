@@ -64,6 +64,8 @@ The defaults shown are the release images for CLI version `0.2.0`. Each CLI vers
 
 For extra Matara settings, put `NAME=value` lines in `matara.env` in the stack directory and run `matara docker up`. Compose reads this optional file using its env-file syntax and passes the settings to the Matara container.
 
+`matara docker up` generates a `MATARA_SECRETS_KEY` on its first run, keeps it in the stack's saved settings, and passes it to Matara. Matara encrypts Floor secrets with it and does not start without it, so it is separate from `SECRET_KEY_BASE`, which signs session cookies. A stack started before this key existed gets one on its next `up` and keeps it afterwards. To rotate it, see "Rotating MATARA_SECRETS_KEY" in the Matara README.
+
 To use an existing model proxy, pass `matara docker up --model-proxy http://proxy.example.com:8317 /path/to/proxy-key`. The URL must be reachable from the runner containers. The stack records the URL and copies the key to a private file. Pass `--model-proxy` each time you start the stack with that proxy. Running `up` without it restores the built-in proxy and its saved sign-ins.
 
 ## Connect to an existing Matara

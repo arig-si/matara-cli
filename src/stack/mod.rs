@@ -311,6 +311,7 @@ fn write_files(dir: &Path, a: &UpArgs, port: u16, s: &mut Settings) -> Result<()
     }
     s.secret("POSTGRES_PASSWORD");
     s.secret("SECRET_KEY_BASE");
+    s.secret("MATARA_SECRETS_KEY");
     // Names this install to matara-docker, so two installs never touch each other's containers.
     if s.get("INSTANCE").is_none() {
         let id = s.secret("INSTANCE_SEED");
