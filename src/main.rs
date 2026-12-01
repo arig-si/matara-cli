@@ -5,6 +5,7 @@ mod archive;
 mod cli;
 mod config;
 mod create;
+mod extension;
 mod floor;
 mod floor_def;
 mod floor_secret;
@@ -84,12 +85,16 @@ fn main() -> ExitCode {
                         floor::load(&client, args, def, cli.output)
                     }
                     (FloorCommand::Export(args), _) => floor::export(&client, args, cli.output),
+                    (FloorCommand::Extension { command }, _) => {
+                        extension::status(&client, command, output)
+                    }
                     (FloorCommand::Secret { command }, _) => {
                         floor_secret::run(&client, command, cli.output)
                     }
                     (FloorCommand::Load(_), None) => unreachable!("read above"),
                 };
             }
+            Command::Extension { command } => return extension::run(&client, command, output),
             Command::WorkOrder { command } => command,
             Command::Docker { .. } | Command::Use { .. } => unreachable!("run above"),
         };

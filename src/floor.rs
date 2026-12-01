@@ -374,9 +374,9 @@ fn plan_load(want: &FloorDef, base: &Topology) -> Result<BTreeSet<String>, Strin
     Ok(recreate)
 }
 
-/// The Station fields a create or a patch carries. `null` clears what the folder does not have.
-fn station_fields(s: &floor_def::Station) -> Value {
-    json!({
+/// Omit absent declarations unless a forked Station needs them cleared.
+fn station_fields(s: &floor_def::Station, current: Option<&Value>) -> Value {
+    let mut fields = json!({
         "title": s.title,
         "job": s.job,
         "prompt": s.prompt,
@@ -384,7 +384,21 @@ fn station_fields(s: &floor_def::Station) -> Value {
         "mcp_servers": s.mcp_servers.as_ref().map_or_else(|| json!([]), |servers| json!(servers)),
         "skills": s.skills,
         "position": s.position,
-    })
+    });
+    if let Some(extensions) = &s.extensions {
+        fields["extensions"] = json!(extensions);
+    } else if current
+        .and_then(|station| station["extensions"].as_object())
+        .is_some_and(|extensions| !extensions.is_empty())
+    {
+        fields["extensions"] = json!({});
+    }
+    if let Some(setup) = &s.setup {
+        fields["setup"] = json!(setup);
+    } else if current.is_some_and(|station| !station["setup"].is_null()) {
+        fields["setup"] = Value::Null;
+    }
+    fields
 }
 
 /// What changes while the Stations and groups are made right.
@@ -467,7 +481,7 @@ fn fill(
     let wanted = want.stations();
     let create =
         |t: &mut Tree, name: &str, s: &floor_def::Station, gname: &str| -> Result<(), String> {
-            let mut body = station_fields(s);
+            let mut body = station_fields(s, None);
             body["name"] = json!(name);
             body["group_id"] = json!(t.group_ids[gname]);
             let made = write(
@@ -493,7 +507,7 @@ fn fill(
                     client,
                     Method::PATCH,
                     &format!("/stations/{}", text(cur, "id")),
-                    Some(station_fields(s)),
+                    Some(station_fields(s, Some(cur))),
                 )?;
             }
             None => create(&mut t, name, s, gname)?,
