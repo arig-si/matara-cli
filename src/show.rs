@@ -248,6 +248,8 @@ pub struct Trouble {
     pub what: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub setup_output: Option<String>,
+    #[serde(skip_serializing)]
+    retry_item_id: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -360,12 +362,13 @@ fn trouble_of(item: &Value, station: &str, root: bool, now: DateTime<Utc>) -> Ve
         return vec![];
     }
     let mut out = Vec::new();
-    let mut record = |what, setup_output| {
+    let mut record = |what, setup_output, retry_item_id| {
         out.push(Trouble {
             item: shown(item, "title"),
             station: station.to_owned(),
             what,
             setup_output,
+            retry_item_id,
         });
     };
     let since = |v: &Value| {
@@ -374,9 +377,11 @@ fn trouble_of(item: &Value, station: &str, root: bool, now: DateTime<Utc>) -> Ve
             .unwrap_or_default()
     };
     let wanted = &item["wanted"];
-    let why = match text(wanted, "reason").as_str() {
+    let reason = wanted["reason"].as_str().unwrap_or_default();
+    let why = match reason {
         "held_gave_up" => Some("its agent gave up"),
         "held_crashes" => Some("its runner kept crashing"),
+        "held_image_incompatible" => Some("its Station image is incompatible"),
         _ => None,
     };
     if let Some(why) = why {
@@ -389,6 +394,9 @@ fn trouble_of(item: &Value, station: &str, root: bool, now: DateTime<Utc>) -> Ve
             .as_str()
             .filter(|tail| !tail.is_empty())
             .map(str::to_owned);
+        let retry_item_id = (reason == "held_image_incompatible")
+            .then(|| shown(item, "id"))
+            .filter(|id| !id.is_empty());
         record(
             format!(
                 "held, nobody runs it: {why} ({}){}. {clears}.",
@@ -396,6 +404,7 @@ fn trouble_of(item: &Value, station: &str, root: bool, now: DateTime<Utc>) -> Ve
                 since(wanted)
             ),
             setup_output,
+            retry_item_id,
         );
     }
     if let Some(a) = item.get("actual").filter(|a| a.is_object()) {
@@ -413,6 +422,7 @@ fn trouble_of(item: &Value, station: &str, root: bool, now: DateTime<Utc>) -> Ve
                     since(a)
                 ),
                 None,
+                None,
             ),
             "waiting" => record(
                 format!(
@@ -420,6 +430,7 @@ fn trouble_of(item: &Value, station: &str, root: bool, now: DateTime<Utc>) -> Ve
                     shown(a, "waiting_for"),
                     since(a)
                 ),
+                None,
                 None,
             ),
             _ => {}
@@ -431,6 +442,7 @@ fn trouble_of(item: &Value, station: &str, root: bool, now: DateTime<Utc>) -> Ve
                 "its runner is not responding{}",
                 since(&item["not_responding"])
             ),
+            None,
             None,
         );
     }
@@ -858,6 +870,12 @@ pub fn render(r: &Report) -> String {
             format!("{}, ", t.station)
         };
         o.push_str(&format!("  ! {who}“{}”: {}\n", short(&t.item, 40), t.what));
+        if let Some(id) = &t.retry_item_id {
+            let _ = writeln!(
+                o,
+                "    After fixing the image, run:\n    matara wo retry {id}"
+            );
+        }
         if let Some(tail) = &t.setup_output {
             o.push_str("    Setup output:\n");
             let _ = writeln!(o, "{}", indent_block(&printable(tail), "    "));

@@ -43,7 +43,7 @@ CLI tokens are saved by address. If you change the port of an existing stack, sa
 
 To sign the built-in proxy in to a model provider, run `matara docker login claude` or `matara docker login codex` and follow the printed instructions. Codex also supports `--device-code`. Use `matara docker status` to see the stack, runners and provider sign-ins.
 
-Supply your own Station images as required by your Floor configuration. The published `matarunner` image is the default base runner. See the Floor folder format for loading a configuration. [FORMAT.md](FORMAT.md)
+The published `matarunner` image is the default Station image. You can supply a custom image with the tools your Floor needs, and the installed Matara release supplies the Runner and adapters. See the Floor format for image requirements and a minimal Dockerfile. [FORMAT.md](FORMAT.md#docker-station-image)
 
 Run `matara docker down` to stop the stack and retain its data. Use `--remove-data` to delete the database, Matara data, runner and Extension volumes, and proxy sign-ins after confirmation. Add `--yes` for noninteractive confirmation.
 
@@ -176,7 +176,7 @@ matara floor export "Product Development" --out floors/exported
 
 Load matches the Floor name in `floor.yaml` or takes a Floor ID with `--floor`. It creates a Floor when needed, forks its default Revision (or the Revision selected by `--from-revision`), and checks the resulting configuration against the folder. A successful load makes the fork the default when it was based on the empty default Revision or when you pass `--make-default`. A failed load reports the unfinished Revision and leaves the previous default in place.
 
-Export writes to a new or empty folder and uses the Floor's default Revision unless you specify `--revision`. Skills are transferred as archives. The folder also carries the runner image when configured.
+Export writes to a new or empty folder and uses the Floor's default Revision unless you specify `--revision`. Skills are transferred as archives. The folder also carries the configured Station image reference.
 
 Load prints `floor_id`, `floor`, `floor_created`, `revision_id` and `default` as JSON. With `-o text` it prints the Floor and Revision IDs. Export prints `floor_id`, `revision_id` and `out` as JSON, or the path with `-o text`. Progress goes to stderr.
 
