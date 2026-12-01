@@ -551,6 +551,10 @@ fn docker_cmd(home: &Path, bin: &Path, args: &[&str]) -> Command {
         .args(args)
         .env("HOME", home)
         .env("PATH", bin)
+        .env_remove("MATARA_URL")
+        .env_remove("MATARA_TOKEN")
+        .env_remove("MATARA_CONFIG")
+        .env_remove("XDG_CONFIG_HOME")
         .stdin(Stdio::null());
     c
 }
