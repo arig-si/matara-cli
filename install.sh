@@ -4,7 +4,7 @@
 #   curl -fsSL https://raw.githubusercontent.com/arig-si/matara-cli/main/install.sh | sh
 #
 # MATARA_INSTALL_DIR   where to put the binary (default: ~/.local/bin)
-# MATARA_VERSION       a version to install instead of the latest, e.g. 0.2.0 (a leading v is fine)
+# MATARA_VERSION       a version to install instead of the latest, e.g. 0.3.0 (a leading v is fine)
 #
 # Downloads the tarball for this OS and CPU, checks it against the release's SHA256SUMS and copies the binary.
 # Needs curl or wget, tar, and sha256sum or shasum. Never uses sudo.

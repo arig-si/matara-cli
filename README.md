@@ -75,11 +75,11 @@ Flags take precedence over environment variables.
 | `--dir` | `MATARA_STACK_DIR` | `~/.matara/docker/` |
 | `--port` | `MATARA_STACK_PORT` | Saved Matara port, or `18080` on first start |
 | `--proxy-port` | `MATARA_STACK_PROXY_PORT` | `18317` for the built-in proxy's management API |
-| `--matara-image` | `MATARA_STACK_MATARA_IMAGE` | `ghcr.io/arig-si/matara:0.2.0` |
-| `--docker-image` | `MATARA_STACK_DOCKER_IMAGE` | `ghcr.io/arig-si/matara-docker:0.2.0` |
-| `--runner-image` | `MATARA_STACK_RUNNER_IMAGE` | `ghcr.io/arig-si/matarunner:0.2.0` |
+| `--matara-image` | `MATARA_STACK_MATARA_IMAGE` | `ghcr.io/arig-si/matara:0.3.0` |
+| `--docker-image` | `MATARA_STACK_DOCKER_IMAGE` | `ghcr.io/arig-si/matara-docker:0.3.0` |
+| `--runner-image` | `MATARA_STACK_RUNNER_IMAGE` | `ghcr.io/arig-si/matarunner:0.3.0` |
 
-The defaults shown are the release images for CLI version `0.2.0`. Each CLI version uses its own version as the default tag for all three images. Docker pulls missing stack images, and the runtime pulls a missing Station image when starting a run. Use the image flags or their environment variables to select a different tag, registry or locally built image.
+The defaults shown are the release images for CLI version `0.3.0`. Each CLI version uses its own version as the default tag for all three images. Docker pulls missing stack images, and the runtime pulls a missing Station image when starting a run. Use the image flags or their environment variables to select a different tag, registry or locally built image.
 
 For extra Matara settings, put `NAME=value` lines in `matara.env` in the stack directory and run `matara docker up`. Compose reads this optional file using its env-file syntax and passes the settings to the Matara container.
 
