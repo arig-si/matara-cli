@@ -52,7 +52,7 @@ impl Settings {
 }
 
 /// 64 hex characters from two random UUIDs (244 random bits), safe in URLs and dotenv files.
-fn random() -> String {
+pub(super) fn random() -> String {
     format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple())
 }
 

@@ -4,11 +4,15 @@ use std::{
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     process::{Command, Output, Stdio},
-    sync::Mutex,
+    sync::{Arc, Mutex},
 };
 
-use axum::{Json, Router, http::StatusCode, routing::get};
-use serde_json::json;
+use axum::{
+    Json, Router,
+    http::StatusCode,
+    routing::{get, put},
+};
+use serde_json::{Value, json};
 
 fn free_port() -> u16 {
     std::net::TcpListener::bind("127.0.0.1:0")
@@ -21,6 +25,18 @@ fn free_port() -> u16 {
 /// The fake Matara, listening on a free port a moment after this returns: `up` refuses a port that is taken, and
 /// waits for Matara to answer.
 fn start_matara() -> u16 {
+    start_matara_with_registry(Arc::default())
+}
+
+#[derive(Default)]
+struct Registry {
+    row: Option<Value>,
+    puts: usize,
+    deletes: usize,
+    lose_reply: bool,
+}
+
+fn start_matara_with_registry(registry: Arc<Mutex<Registry>>) -> u16 {
     let port = free_port();
     let app = Router::new()
         .route("/favicon.ico", get(|| async { "ok" }))
@@ -36,6 +52,39 @@ fn start_matara() -> u16 {
                         StatusCode::UNAUTHORIZED,
                         Json(json!({"detail": "unauthorized"})),
                     ),
+                }
+            }),
+        )
+        .route("/rest/v1/extensions", get({
+            let registry = Arc::clone(&registry);
+            move || async move {
+                let rows: Vec<_> = registry.lock().unwrap().row.clone().into_iter().collect();
+                Json(json!({"data": rows, "next_after": null}))
+            }
+        }))
+        .route("/rest/v1/extensions/{identifier}",
+            put({
+                let registry = Arc::clone(&registry);
+                move |axum::extract::Path(identifier): axum::extract::Path<String>, Json(body): Json<Value>| async move {
+                    let mut state = registry.lock().unwrap();
+                    state.puts += 1;
+                    let row = json!({"identifier": identifier, "address": body["address"], "registered_at": state.puts.to_string()});
+                    state.row = Some(row.clone());
+                    let mut response = row;
+                    response["key"] = json!(format!("registration-key-{}", state.puts));
+                    if std::mem::take(&mut state.lose_reply) {
+                        return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"detail": response["key"]})));
+                    }
+                    (StatusCode::OK, Json(json!({"data": response})))
+                }
+            }).delete(move || async move {
+                let mut state = registry.lock().unwrap();
+                match state.row.take() {
+                    Some(row) => {
+                        state.deletes += 1;
+                        (StatusCode::OK, Json(json!({"data": row})))
+                    }
+                    None => (StatusCode::NOT_FOUND, Json(json!({}))),
                 }
             }),
         );
@@ -64,7 +113,24 @@ case "$*" in
   *" bin/first-owner "*) printf '%s\n' 'Email: owner@example.com' 'Password: web-password' 'Token: mtr_owner_secret' ;;
   *"bin/runtime-token "*) printf '%s\n' 'mtr_runtime_secret' ;;
   *" ps "*) echo '{{"Service":"matara","State":"running","Health":""}}'
-            echo '{{"Service":"runner-build","State":"running","Health":""}}' ;;
+            echo '{{"Service":"runner-build","State":"running","Health":""}}'
+            if [ -f "{d}/extension-running" ]; then
+                echo '{{"Service":"extension-github","State":"running","Health":""}}'
+            fi ;;
+  *" up "*" extension-github") if [ -f "{d}/extension-fails" ]; then
+                                  printf '%s\n' "$MATARA_LOCAL_EXTENSION_KEY" "$MATARA_LOCAL_EXTENSION_OWNER_KEY" >&2
+                                  exit 1
+                              fi
+                              case "$*" in
+                                  *" -f - "*) cat > "{d}/extension-overlay" ;;
+                                  *) rm -f "{d}/extension-overlay" ;;
+                              esac
+                              touch "{d}/extension-running" "{d}/extension-volume"
+                              printf '%s\n' "$MATARA_LOCAL_EXTENSION_KEY" "$MATARA_LOCAL_EXTENSION_OWNER_KEY" "$MATARA_LOCAL_EXTENSION_PUBLIC_URL" "$MATARA_LOCAL_EXTENSION_PORT" > "{d}/extension-environment" ;;
+  *" rm "*" extension-github") if [ -f "{d}/extension-remove-fails" ]; then exit 1; fi
+                              rm -f "{d}/extension-running" ;;
+  *" down "*) rm -f "{d}/extension-running"
+              case "$*" in *" --volumes") rm -f "{d}/extension-volume" ;; esac ;;
   *" run "*) if [ -f "{d}/run-output" ]; then cat "{d}/run-output"; fi
              if [ -f "{d}/run-hangs" ]; then exec sleep 30; fi
              if [ -f "{d}/run-fails" ]; then echo "Error response from daemon: pull access denied for model-proxy" >&2; exit 1; fi ;;
@@ -626,4 +692,262 @@ fn a_failed_login_shows_what_the_helper_said() {
         out.contains("https://claude.example.com/oauth/authorize?x=1&y=2"),
         "{out}"
     );
+}
+
+#[test]
+fn unknown_catalog_name_is_rejected_before_docker() {
+    let tmp = tempfile::tempdir().unwrap();
+    let bin = fake_docker(tmp.path());
+    for args in [
+        ["up", "--extension", "unknown"],
+        ["extension", "enable", "unknown"],
+        ["extension", "disable", "unknown"],
+    ] {
+        let output = docker_cmd(tmp.path(), &bin, &args).output().unwrap();
+        assert!(!output.status.success());
+        assert!(text(&output).contains("available: github"));
+    }
+    assert!(!tmp.path().join("calls").exists());
+}
+
+#[test]
+fn invalid_image_overrides_are_rejected_before_docker() {
+    let tmp = tempfile::tempdir().unwrap();
+    let bin = fake_docker(tmp.path());
+    for (args, expected) in [
+        (&["up", "--extension-image", "github"][..], "NAME=IMAGE"),
+        (&["up", "--extension-image", "github="][..], "NAME=IMAGE"),
+        (
+            &[
+                "extension",
+                "enable",
+                "github",
+                "--extension-image",
+                "unknown=local:test",
+            ][..],
+            "available: github",
+        ),
+        (
+            &[
+                "up",
+                "--extension-image",
+                "github=local:first",
+                "--extension-image",
+                "github=local:second",
+            ][..],
+            "more than once",
+        ),
+    ] {
+        let output = docker_cmd(tmp.path(), &bin, args).output().unwrap();
+        assert!(!output.status.success());
+        assert!(text(&output).contains(expected), "{}", text(&output));
+    }
+    assert!(!tmp.path().join("calls").exists());
+}
+
+#[test]
+fn image_overrides_only_apply_to_the_requested_extension_start() {
+    let tmp = tempfile::tempdir().unwrap();
+    let registry = Arc::new(Mutex::new(Registry::default()));
+    let port = start_matara_with_registry(Arc::clone(&registry));
+    let bin = fake_docker(tmp.path());
+    let home = tmp.path().join("home");
+    let stack = home.join(".matara/docker");
+    let overlay = tmp.path().join("extension-overlay");
+    let up = |args: &[&str]| {
+        let output = matara(&home, &bin, port, args);
+        assert!(output.status.success(), "{}", text(&output));
+    };
+    let enable = |args: &[&str]| {
+        let output = docker_cmd(&home, &bin, args).output().unwrap();
+        assert!(output.status.success(), "{}", text(&output));
+    };
+    let check_overlay = |image: &str| {
+        let actual: Value =
+            serde_norway::from_str(&std::fs::read_to_string(&overlay).unwrap()).unwrap();
+        assert_eq!(
+            actual,
+            json!({"services": {"extension-github": {"image": image}}})
+        );
+    };
+    let saved_files = || {
+        [
+            "docker.env",
+            "secrets/extension-github.json",
+            "extensions.yaml",
+        ]
+        .map(|path| std::fs::read_to_string(stack.join(path)).unwrap())
+    };
+
+    up(&[
+        "up",
+        "--extension",
+        "github",
+        "--extension-image",
+        "github=local/extension:up",
+    ]);
+    check_overlay("local/extension:up");
+    let [settings, state, compose] = saved_files();
+    let defaults: serde_norway::Value = serde_norway::from_str(&compose).unwrap();
+    assert_eq!(
+        defaults["services"]["extension-github"]["image"].as_str(),
+        Some("ghcr.io/arig-si/matara-ext-github:latest")
+    );
+    let saved = [settings, state, compose];
+    assert!(saved.iter().all(|text| !text.contains("local/extension")));
+    up(&["up"]);
+    assert!(!overlay.exists());
+
+    up(&["up", "--extension-image", "github=local/extension:up"]);
+    check_overlay("local/extension:up");
+    let enable_with_image = [
+        "extension",
+        "enable",
+        "github",
+        "--extension-image",
+        "github=localhost:5000/extension:enable",
+    ];
+    enable(&enable_with_image);
+    check_overlay("localhost:5000/extension:enable");
+    enable(&enable_with_image);
+    check_overlay("localhost:5000/extension:enable");
+    assert_eq!(saved_files(), saved);
+    enable(&["extension", "enable", "github"]);
+    assert!(!overlay.exists());
+    assert_eq!(saved_files(), saved);
+    assert_eq!(registry.lock().unwrap().puts, 1);
+
+    let calls = std::fs::read_to_string(tmp.path().join("calls")).unwrap();
+    assert_eq!(
+        calls.lines().filter(|call| call.contains(" -f - ")).count(),
+        4
+    );
+    assert!(
+        calls
+            .lines()
+            .filter(|call| call.contains(" -f - "))
+            .all(|call| call.ends_with("--no-deps extension-github"))
+    );
+}
+
+#[test]
+fn catalog_lifecycle_reconciles_registration_and_container_and_keeps_data() {
+    let tmp = tempfile::tempdir().unwrap();
+    let registry = Arc::new(Mutex::new(Registry {
+        lose_reply: true,
+        ..Registry::default()
+    }));
+    let port = start_matara_with_registry(Arc::clone(&registry));
+    let bin = fake_docker(tmp.path());
+    let home = tmp.path().join("home");
+    let local = home.join(".matara/docker");
+    let run = |args: &[&str], success| {
+        let output = docker_cmd(&home, &bin, args).output().unwrap();
+        let out = text(&output);
+        assert_eq!(output.status.success(), success, "{out}");
+        assert!(!out.contains("registration-key-"), "{out}");
+        out
+    };
+
+    let first = matara(&home, &bin, port, &["up", "--extension", "github"]);
+    assert!(!first.status.success(), "{}", text(&first));
+    assert!(text(&first).contains("HTTP 500"));
+    assert!(!text(&first).contains("registration-key-"));
+    assert_eq!(registry.lock().unwrap().puts, 1);
+    assert!(run(&["status"], true).contains("incomplete (registration missing or changed)"));
+
+    let fail = tmp.path().join("extension-fails");
+    std::fs::write(&fail, "").unwrap();
+    let failed_start = run(&["extension", "enable", "github"], false);
+    assert!(failed_start.contains("Docker could not start extension-github"));
+    assert!(run(&["status"], true).contains("incomplete (container stopped)"));
+    let state = local.join("secrets/extension-github.json");
+    assert_eq!(mode(&state), 0o600);
+    let saved: Value = serde_json::from_str(&std::fs::read_to_string(state).unwrap()).unwrap();
+    let owner = saved["owner_key"].as_str().unwrap();
+    assert!(!failed_start.contains(owner));
+    std::fs::remove_file(fail).unwrap();
+
+    let up = matara(&home, &bin, port, &["up", "--extension", "github"]);
+    assert!(up.status.success(), "{}", text(&up));
+    let enable = || run(&["extension", "enable", "github"], true);
+    let link = enable();
+    assert!(text(&up).contains(link.trim()));
+    assert_eq!(enable(), link);
+    assert_eq!(registry.lock().unwrap().puts, 2);
+    let row = registry.lock().unwrap().row.clone().unwrap();
+    assert_eq!(row["identifier"], "si.arig.matara.github");
+    assert_eq!(row["address"], "http://extension-github:8080");
+    let env = std::fs::read_to_string(tmp.path().join("extension-environment")).unwrap();
+    let fields: Vec<_> = env.lines().collect();
+    assert_eq!(fields[0], "registration-key-2");
+    assert_eq!(fields[1], owner);
+    assert_ne!(fields[0], fields[1]);
+    assert_eq!(fields[2], format!("http://127.0.0.1:{}", fields[3]));
+    assert!(link.contains(&format!("{}/#key={owner}", fields[2])));
+    let output = run(&["status"], true);
+    assert!(output.contains("Extension github: enabled"));
+    assert!(!output.contains(owner));
+    let calls = std::fs::read_to_string(tmp.path().join("calls")).unwrap();
+    assert!(!calls.contains(owner) && !calls.contains("registration-key-"));
+    assert!(calls.lines().any(|call| {
+        call.contains("extensions.yaml") && call.contains("--no-deps extension-github")
+    }));
+
+    let yaml = std::fs::read_to_string(local.join("extensions.yaml")).unwrap();
+    let compose: serde_norway::Value = serde_norway::from_str(&yaml).unwrap();
+    let service = &compose["services"]["extension-github"];
+    assert_eq!(
+        service["image"].as_str(),
+        Some("ghcr.io/arig-si/matara-ext-github:latest")
+    );
+    assert_eq!(
+        service["ports"][0].as_str(),
+        Some("127.0.0.1:${MATARA_LOCAL_EXTENSION_PORT:-}:8080")
+    );
+    assert_eq!(
+        service["volumes"][0].as_str(),
+        Some("extension-github-data:/data")
+    );
+    assert!(compose["volumes"].get("extension-github-data").is_some());
+
+    let volume = tmp.path().join("extension-volume");
+    std::fs::write(&volume, "connected").unwrap();
+    run(&["down"], true);
+    assert_eq!(std::fs::read_to_string(&volume).unwrap(), "connected");
+    assert!(!tmp.path().join("extension-running").exists());
+    let restarted = matara(&home, &bin, port, &["up"]);
+    assert!(restarted.status.success(), "{}", text(&restarted));
+    assert!(!text(&restarted).contains(owner));
+    assert!(tmp.path().join("extension-running").exists());
+    assert_eq!(registry.lock().unwrap().puts, 2);
+
+    let fail = tmp.path().join("extension-remove-fails");
+    std::fs::write(&fail, "").unwrap();
+    run(&["extension", "disable", "github"], false);
+    assert!(run(&["status"], true).contains("Extension github: disable pending"));
+    std::fs::remove_file(fail).unwrap();
+    run(&["extension", "disable", "github"], true);
+    run(&["extension", "disable", "github"], true);
+    assert_eq!(registry.lock().unwrap().deletes, 1);
+    assert!(!tmp.path().join("extension-running").exists());
+    assert_eq!(std::fs::read_to_string(&volume).unwrap(), "connected");
+    assert!(run(&["status"], true).contains("Extension github: disabled"));
+
+    let custom = json!({
+        "identifier": "si.arig.matara.github",
+        "address": "https://example.test/extension",
+        "registered_at": "custom",
+    });
+    registry.lock().unwrap().row = Some(custom.clone());
+    assert!(run(&["extension", "enable", "github"], false).contains("different address"));
+    run(&["extension", "disable", "github"], true);
+    assert_eq!(registry.lock().unwrap().row.take(), Some(custom));
+
+    enable();
+    assert_eq!(registry.lock().unwrap().puts, 3);
+    assert_eq!(std::fs::read_to_string(&volume).unwrap(), "connected");
+    run(&["extension", "disable", "github"], true);
+    run(&["down", "--remove-data", "--yes"], true);
+    assert!(!volume.exists());
 }

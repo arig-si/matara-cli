@@ -45,7 +45,26 @@ To sign the built-in proxy in to a model provider, run `matara docker login clau
 
 Supply your own Station images as required by your Floor configuration. The published `matarunner` image is the default base runner. See the Floor folder format for loading a configuration. [FORMAT.md](FORMAT.md)
 
-Run `matara docker down` to stop the stack and retain its data. Use `--remove-data` to delete the database, Matara data, runner volumes and proxy sign-ins after confirmation. Add `--yes` for noninteractive confirmation.
+Run `matara docker down` to stop the stack and retain its data. Use `--remove-data` to delete the database, Matara data, runner and Extension volumes, and proxy sign-ins after confirmation. Add `--yes` for noninteractive confirmation.
+
+### Local Extensions
+
+Use `matara docker up --extension NAME` to enable a catalog Extension when starting Matara. Repeat `--extension` for multiple names. With the stack already running, use `matara docker extension enable NAME`. An unknown name lists the available catalog entries.
+
+To use a different image for one invocation, replace `NAME` with the catalog name in these commands:
+
+```sh
+matara docker up --extension NAME --extension-image NAME=local/extension:dev
+matara docker extension enable NAME --extension-image NAME=local/extension:dev
+```
+
+With `docker up`, repeat `--extension-image` for different Extensions. You can also override an already enabled Extension without repeating `--extension`. The running container uses the chosen image until it is reconciled again. The next start or enable without the flag uses the catalog image.
+
+Enable prints a direct loopback URL for the Extension's owner page. Open this URL in your browser and keep the full link private because its fragment grants owner access. Run the enable command again to get the link. `matara docker status` shows the state of each catalog Extension without printing credentials.
+
+Run `matara docker extension disable NAME` while the stack is running to stop the Extension and remove its registration. Its data stays in a Docker volume for the next enable. A regular `matara docker down` retains the enabled choices and data, and the next `matara docker up` starts those Extensions again.
+
+For a service you run yourself, use `matara extension register`.
 
 ### Settings
 

@@ -2,12 +2,14 @@
 
 mod bootstrap;
 mod docker;
+mod extensions;
 mod login;
 mod settings;
 
 use std::{
-    fs,
+    fs::{self, File, OpenOptions},
     io::{ErrorKind, IsTerminal, Write},
+    os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
     time::{Duration, Instant},
 };
@@ -33,6 +35,9 @@ pub enum DockerCommand {
     Down(DownArgs),
     /// Show what runs, and where
     Status(Where),
+    /// Manage catalog Extensions in this local stack
+    #[command(subcommand)]
+    Extension(extensions::Command),
     /// Sign the model proxy in to Claude or Codex, once
     Login(login::LoginArgs),
 }
@@ -124,13 +129,19 @@ pub struct UpArgs {
     /// Use an existing model proxy reachable from runners, with a key read from a file (default: built-in proxy)
     #[arg(long, num_args = 2, value_names = ["URL", "KEY_FILE"], action = clap::ArgAction::Set)]
     model_proxy: Option<Vec<String>>,
+    /// Enable a catalog Extension (repeat for multiple Extensions)
+    #[arg(long, value_name = "NAME")]
+    extension: Vec<String>,
+    /// Use a different image for a catalog Extension on this invocation (repeat for multiple Extensions)
+    #[arg(long, value_name = "NAME=IMAGE")]
+    extension_image: Vec<String>,
 }
 
 #[derive(Debug, Args)]
 pub struct DownArgs {
     #[command(flatten)]
     at: Where,
-    /// Also delete the database, Matara data, runner volumes and model proxy sign-ins
+    /// Also delete the database, Matara data, runner and Extension volumes, and model proxy sign-ins
     #[arg(long)]
     remove_data: bool,
     /// Do not ask before deleting the data
@@ -143,6 +154,7 @@ pub fn run(command: &DockerCommand) -> Result<(), String> {
         DockerCommand::Up(a) => up(a),
         DockerCommand::Down(a) => down(a),
         DockerCommand::Status(a) => status(a),
+        DockerCommand::Extension(a) => extensions::run(a),
         DockerCommand::Login(a) => login::run(&a.at.path()?, a),
     }
 }
@@ -152,8 +164,16 @@ fn say(line: impl AsRef<str>) {
 }
 
 fn up(a: &UpArgs) -> Result<(), String> {
+    let requested = a
+        .extension
+        .iter()
+        .map(|name| extensions::lookup(name))
+        .collect::<Result<Vec<_>, _>>()?;
+    let images = extensions::image_overrides(&a.extension_image)?;
     let dir = a.at.path()?;
     docker::preflight()?;
+    check_dir(&dir)?;
+    let _lock = lock_stack(&dir)?;
     check_dir(&dir)?;
     let compose = a.at.compose()?;
     let mut settings = Settings::load(&dir)?;
@@ -210,6 +230,7 @@ fn up(a: &UpArgs) -> Result<(), String> {
     }
     runtime.push("matara-docker");
     compose.run(&runtime)?;
+    extensions::reconcile(&dir, &compose, &url, &requested, &images)?;
     println!("Matara runs at {url}");
     say("Next: `matara floor load` to load a Floor, then `matara wo create`.");
     Ok(())
@@ -243,13 +264,33 @@ fn external_proxy(args: &[String]) -> Result<(String, String), String> {
     Ok((address.to_string(), key.to_owned()))
 }
 
+const LOCK_FILE: &str = ".lifecycle.lock";
+
+/// Serialize changes to the stack and Extension registrations from local CLI invocations.
+fn lock_stack(dir: &Path) -> Result<File, String> {
+    config::create_private_dir(dir)?;
+    let path = dir.join(LOCK_FILE);
+    let fail = |e: std::io::Error| format!("{}: {e}", path.display());
+    let lock = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(&path)
+        .map_err(fail)?;
+    lock.lock().map_err(fail)?;
+    Ok(lock)
+}
+
 /// A new stack folder may already contain the user-owned Matara settings file.
 fn check_dir(dir: &Path) -> Result<(), String> {
     let fail = |e: std::io::Error| format!("{}: {e}", dir.display());
     if dir.exists() && !dir.join(settings::FILE).exists() {
         for entry in dir.read_dir().map_err(fail)? {
             let entry = entry.map_err(fail)?;
-            if entry.file_name() != MATARA_ENV_FILE || !entry.path().is_file() {
+            if !entry.path().is_file()
+                || (entry.file_name() != MATARA_ENV_FILE && entry.file_name() != LOCK_FILE)
+            {
                 return Err(format!(
                     "{} is not empty and was not made by `matara docker up`: give a new folder or one containing only {MATARA_ENV_FILE} with --dir",
                     dir.display()
@@ -384,6 +425,7 @@ fn down(a: &DownArgs) -> Result<(), String> {
             dir.display()
         ));
     }
+    let _lock = lock_stack(&dir)?;
     if a.remove_data && !a.yes && !confirm()? {
         return Err("nothing was stopped or deleted".to_owned());
     }
@@ -397,6 +439,7 @@ fn down(a: &DownArgs) -> Result<(), String> {
     }
     compose.run(&args)?;
     if a.remove_data {
+        extensions::remove_state(&dir)?;
         if let Some(instance) = &instance {
             docker::remove_runner_volumes(instance)?;
         }
@@ -422,7 +465,7 @@ fn confirm() -> Result<bool, String> {
         return Err("--remove-data deletes everything Matara keeps on this machine: add --yes to confirm it without a terminal".to_owned());
     }
     eprint!(
-        "This deletes the database, Matara data, runner volumes and model proxy sign-ins. Type yes to go on: "
+        "This deletes the database, Matara data, runner and Extension volumes, and model proxy sign-ins. Type yes to go on: "
     );
     std::io::stderr().flush().ok();
     let mut line = String::new();
@@ -444,9 +487,10 @@ fn status(at: &Where) -> Result<(), String> {
         ));
     };
     let services = compose.services()?;
+    let url = format!("http://localhost:{port}");
     if services.is_empty() {
         println!("Stopped. `matara docker up` starts it again.");
-        return Ok(());
+        return extensions::status(dir, &url, &services);
     }
     let width = services.iter().map(|(s, _, _)| s.len()).max().unwrap_or(0);
     for (service, state, health) in &services {
@@ -457,7 +501,8 @@ fn status(at: &Where) -> Result<(), String> {
         };
         println!("{service:<width$}  {state}{health}");
     }
-    println!("Address: http://localhost:{port}");
+    extensions::status(dir, &url, &services)?;
+    println!("Address: {url}");
     if let Some(address) = s.get(EXTERNAL_PROXY_URL) {
         println!("External model proxy: {address}");
     } else {

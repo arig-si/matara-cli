@@ -1,8 +1,9 @@
 //! Docker and `docker compose`, run as the user would run them.
 
 use std::{
+    io::Write,
     path::{Path, PathBuf},
-    process::{Command, Output},
+    process::{Command, Output, Stdio},
 };
 
 use serde_json::Value;
@@ -63,14 +64,14 @@ impl Compose {
     }
 
     pub fn output(&self, args: &[&str]) -> Result<Output, String> {
-        let all = self.command_line(args);
+        let all = self.command_line(args, false);
         docker(&all.iter().map(String::as_str).collect::<Vec<_>>())
     }
 
     /// Starts `docker compose <args>` with the person's terminal as its input and its output piped to the caller.
     pub fn spawn(&self, args: &[&str]) -> Result<std::process::Child, String> {
         Command::new("docker")
-            .args(self.command_line(args))
+            .args(self.command_line(args, false))
             .stdin(std::process::Stdio::inherit())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
@@ -78,7 +79,48 @@ impl Compose {
             .map_err(|e| format!("cannot run docker: {e}"))
     }
 
-    fn command_line(&self, args: &[&str]) -> Vec<String> {
+    pub fn extension_up(
+        &self,
+        service: &str,
+        image: Option<&str>,
+        env: &[(&str, &str)],
+    ) -> Result<(), String> {
+        let args = ["up", "--detach", "--quiet-pull", "--no-deps", service];
+        let mut command = Command::new("docker");
+        command
+            .args(self.command_line(&args, image.is_some()))
+            .envs(env.iter().copied());
+        let output = if let Some(image) = image {
+            // Compose reads this one-service override from stdin, leaving the saved file alone.
+            let overlay = serde_json::json!({"services": {service: {"image": image}}});
+            let mut child = command
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .map_err(|e| format!("cannot run docker: {e}"))?;
+            let written = write!(child.stdin.take().expect("piped Docker stdin"), "{overlay}");
+            let output = child.wait_with_output();
+            if output.as_ref().is_ok_and(|out| out.status.success()) {
+                written.map_err(|e| format!("cannot send the image override to Docker: {e}"))?;
+            }
+            output
+        } else {
+            command.output()
+        }
+        .map_err(|e| format!("cannot run docker: {e}"))?;
+        if output.status.success() {
+            Ok(())
+        } else {
+            // Compose resolves the credentials from its environment. Keep its diagnostics private.
+            Err(format!(
+                "Docker could not start {service} ({}). Run the Extension enable command again to retry.",
+                output.status
+            ))
+        }
+    }
+
+    fn command_line(&self, args: &[&str], read_overlay: bool) -> Vec<String> {
         let path = |name: &str| self.dir.join(name).to_string_lossy().into_owned();
         let mut all: Vec<String> = [
             "compose",
@@ -88,13 +130,14 @@ impl Compose {
         ]
         .map(str::to_owned)
         .into();
-        all.extend([
-            path(""),
-            "-f".into(),
-            path("compose.yaml"),
-            "--env-file".into(),
-            path(super::settings::FILE),
-        ]);
+        all.extend([path(""), "-f".into(), path("compose.yaml")]);
+        if self.dir.join(super::extensions::COMPOSE_FILE).is_file() {
+            all.extend(["-f".into(), path(super::extensions::COMPOSE_FILE)]);
+        }
+        if read_overlay {
+            all.extend(["-f".into(), "-".into()]);
+        }
+        all.extend(["--env-file".into(), path(super::settings::FILE)]);
         if args.first() == Some(&"up") {
             // Compose still prints the daemon error, without the progress that led to it.
             all.extend(["--progress".into(), "quiet".into()]);
