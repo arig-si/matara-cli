@@ -22,12 +22,14 @@ services:
   matara:
     image: ${IMAGE_MATARA}
     init: true
+{{MATARA_EXTRA_HOSTS}}
     env_file:
       - path: ./matara.env
         required: false
     environment:
       DATABASE_URL: ecto://matara:${POSTGRES_PASSWORD}@postgres/matara
       SECRET_KEY_BASE: ${SECRET_KEY_BASE}
+      MATARA_SECRETS_KEY: ${MATARA_SECRETS_KEY}
       PHX_HOST: localhost
       PHX_SCHEME: http
       PHX_PUBLIC_PORT: ${MATARA_PORT}

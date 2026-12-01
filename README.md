@@ -64,6 +64,8 @@ The defaults shown are the release images for CLI version `0.2.0`. Each CLI vers
 
 For extra Matara settings, put `NAME=value` lines in `matara.env` in the stack directory and run `matara docker up`. Compose reads this optional file using its env-file syntax and passes the settings to the Matara container.
 
+`matara docker up` generates a `MATARA_SECRETS_KEY` on its first run, keeps it in the stack's saved settings, and passes it to Matara. Matara encrypts Floor secrets with it and does not start without it, so it is separate from `SECRET_KEY_BASE`, which signs session cookies. A stack started before this key existed gets one on its next `up` and keeps it afterwards. To rotate it, see "Rotating MATARA_SECRETS_KEY" in the Matara README.
+
 To use an existing model proxy, pass `matara docker up --model-proxy http://proxy.example.com:8317 /path/to/proxy-key`. The URL must be reachable from the runner containers. The stack records the URL and copies the key to a private file. Pass `--model-proxy` each time you start the stack with that proxy. Running `up` without it restores the built-in proxy and its saved sign-ins.
 
 ## Connect to an existing Matara
@@ -158,6 +160,75 @@ Load matches the Floor name in `floor.yaml` or takes a Floor ID with `--floor`. 
 Export writes to a new or empty folder and uses the Floor's default Revision unless you specify `--revision`. Skills are transferred as archives. The folder also carries the runner image when configured.
 
 Load prints `floor_id`, `floor`, `floor_created`, `revision_id` and `default` as JSON. With `-o text` it prints the Floor and Revision IDs. Export prints `floor_id`, `revision_id` and `out` as JSON, or the path with `-o text`. Progress goes to stderr.
+
+## Give a Station access to a local MCP server
+
+Start the local stack with `matara docker up` and run the CRM MCP server on your host at port 8787. Docker Desktop on macOS supplies `host.docker.internal`. On native Linux, the stack adds that hostname to the Matara service using Docker's `host-gateway`. The CRM listener must bind to an address reachable from the Docker bridge, such as the host gateway address or `0.0.0.0`. A listener bound only to `127.0.0.1` on native Linux is unreachable from the container.
+
+Save this as `floors/crm/floor.yaml`.
+
+```yaml
+floor: CRM
+top_group:
+  name: crm
+  root_station: sales
+  stations:
+    - name: sales
+      mcp_servers:
+        - name: crm
+          url: http://host.docker.internal:8787/mcp
+          headers:
+            Authorization: { secret: crm-token }
+            X-Tenant: acme
+      profiles:
+        - name: codex
+          harness: codex
+          model: gpt-6.2-sol
+          when: Use Codex
+          recommended: true
+        - name: claude
+          harness: claude_code
+          model: claude-sonnet-4-6
+          when: Use Claude Code
+```
+
+Both profiles use the same declaration. Literal and stored header values must be ASCII. Each harness receives a server named `crm` at Matara's address. Matara adds the declared headers when it forwards a call. A Station with a `remote-acp` profile must omit `mcp_servers`, even an empty list.
+
+Load the definition and check its named references. The first status reports `crm-token` as `missing` on a new Floor.
+
+```sh
+matara floor load floors/crm --make-default
+matara floor secret status CRM -o text
+```
+
+As a Floor Owner, set `crm-token` from a private file containing the full Authorization header value, including the `Bearer ` prefix and with no trailing newline.
+
+```sh
+matara floor secret set CRM crm-token --file ./crm-header.txt
+matara floor secret list CRM -o text
+matara floor secret status CRM -o text
+```
+
+Run `set` again to replace the value. For example, with the new full header in the shell variable `CRM_AUTHORIZATION`, pipe it with `printf %s "$CRM_AUTHORIZATION" | matara floor secret set CRM crm-token --stdin`. The CLI passes the ASCII input as written. A secret must be 1 to 8192 bytes. Use a single line with no trailing newline or surrounding spaces or tabs. Use a pipe or file redirection with `--stdin` to avoid terminal echo.
+
+With `crm-token` set, write a request and submit it using either profile.
+
+```sh
+cat > crm-check.md <<'EOF'
+# Check CRM access
+
+Call the crm lookup tool and report the result.
+EOF
+matara wo create crm-check.md --floor CRM --profile codex --budget 2.00 --yes
+matara wo create crm-check.md --floor CRM --profile claude --budget 2.00 --yes
+matara floor export CRM --out floors/crm-exported
+matara floor secret delete CRM crm-token
+matara floor secret status CRM -o text
+```
+
+The export carries the `crm-token` reference. The secret is stored on the Floor and resolved by Matara at call time. Load can create the Revision before the secret is set. After deletion, status reports `missing` and Matara refuses new submissions to Revisions that need the secret.
+
+All four secret commands accept the Floor's exact name or UUID and the global connection and output flags. `status` checks the Default Revision or an explicit `--revision ID` belonging to the Floor. It exits successfully when it reports a missing reference. Text output shows names and timestamps for `list`, `set` and `delete`, and names and `set` or `missing` for `status`. JSON output wraps the complete list or the mutation's metadata in `data`.
 
 ## Tests
 

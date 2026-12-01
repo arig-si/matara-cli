@@ -2,6 +2,7 @@
 
 use std::{
     collections::BTreeMap,
+    io::Write,
     path::Path,
     process::{Command, Output, Stdio},
     sync::{Arc, Mutex},
@@ -27,6 +28,7 @@ struct Fake {
     skills: BTreeMap<(String, String), Vec<u8>>,
     uploads: usize,
     refuse_station: bool,
+    secrets: BTreeMap<(String, String), String>,
 }
 
 type Shared = Arc<Mutex<Fake>>;
@@ -37,6 +39,28 @@ fn page(data: impl Iterator<Item = Value>) -> Response {
 
 fn resource(data: &Value) -> Response {
     Json(json!({"data": data})).into_response()
+}
+
+const TIMESTAMP: &str = "2026-11-30T15:30:00.000000Z";
+
+fn metadata(name: &str) -> Value {
+    json!({"name": name, "last_set_at": TIMESTAMP})
+}
+
+fn secret_page(uri: &Uri, rows: Vec<Value>) -> Response {
+    // Return one row at a time to exercise pagination on tiny fixtures.
+    let query = uri.query().unwrap();
+    assert!(query.starts_with("limit=100"));
+    let after = query.split_once("&after=").map_or("", |(_, cursor)| cursor);
+    let mut rest = rows
+        .into_iter()
+        .filter(|row| row["name"].as_str().unwrap() > after);
+    let row = rest.next();
+    let next = row
+        .as_ref()
+        .filter(|_| rest.next().is_some())
+        .map(|row| &row["name"]);
+    Json(json!({"data": row.iter().collect::<Vec<_>>(), "next_after": next})).into_response()
 }
 
 fn digest(data: &[u8]) -> String {
@@ -128,6 +152,57 @@ async fn route(
             f.floors.insert(floor, out.clone());
             resource(&out)
         }
+        (Method::PUT, ["floors", id, "secrets", name]) => {
+            assert!(f.floors.contains_key(*id));
+            let body = json_body();
+            let value = body["value"].as_str().unwrap();
+            assert_eq!(body.as_object().unwrap().len(), 1);
+            if value.ends_with('\n') {
+                assert_eq!(value, "Bearer private-marker\n");
+                return (
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    Json(json!({"errors": {"value": [value]}})),
+                )
+                    .into_response();
+            }
+            f.secrets
+                .insert((id.to_string(), name.to_string()), value.to_owned());
+            // A stray response field must not make the CLI print a value.
+            let mut row = metadata(name);
+            row["value"] = json!(value);
+            resource(&row)
+        }
+        (Method::DELETE, ["floors", id, "secrets", name]) => {
+            assert!(body.is_empty());
+            match f.secrets.remove(&(id.to_string(), name.to_string())) {
+                Some(_) => resource(&metadata(name)),
+                None => StatusCode::NOT_FOUND.into_response(),
+            }
+        }
+        (Method::GET, ["floors", id, "secrets"]) => secret_page(
+            &uri,
+            f.secrets
+                .keys()
+                .filter(|(floor, _)| floor == *id)
+                .map(|(_, name)| metadata(name))
+                .collect(),
+        ),
+        (Method::GET, ["revisions", id, "secret-references"]) => {
+            let floor = f.revisions[*id]["floor_id"].as_str().unwrap();
+            let names = ["crm-backup", "crm-token"];
+            secret_page(
+                &uri,
+                names
+                    .into_iter()
+                    .map(|name| {
+                        json!({
+                            "name": name,
+                            "set": f.secrets.contains_key(&(floor.to_owned(), name.to_owned()))
+                        })
+                    })
+                    .collect(),
+            )
+        }
         (Method::GET, ["floors", id, "revisions"]) => page(
             f.revisions
                 .values()
@@ -161,6 +236,7 @@ async fn route(
                     .into_response();
             }
             let mut station = json_body();
+            assert!(station["mcp_servers"].is_array());
             let sid = f.id();
             station["id"] = json!(sid);
             station["revision_id"] = json!(id);
@@ -181,10 +257,18 @@ async fn route(
                 "groups" => &mut f.groups,
                 _ => &mut f.stations,
             };
+            let patch = json_body();
+            if *kind == "stations" {
+                if patch.get("profiles").is_some() {
+                    assert!(patch["mcp_servers"].is_array());
+                } else {
+                    assert!(patch.get("mcp_servers").is_none());
+                }
+            }
             let row = rows.get_mut(*id).unwrap();
             row.as_object_mut()
                 .unwrap()
-                .extend(json_body().as_object().unwrap().clone());
+                .extend(patch.as_object().unwrap().clone());
             resource(row)
         }
         (Method::DELETE, ["groups", id]) => resource(&f.groups.remove(*id).unwrap()),
@@ -267,12 +351,18 @@ fn serve() -> (String, Shared) {
     (format!("http://{}", rx.recv().unwrap()), state)
 }
 
-fn matara(url: &str, args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_matara"))
+fn matara_command(url: &str, args: &[&str]) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_matara"));
+    command
         .env("MATARA_CONFIG", "/nonexistent/matara.yaml")
         .args(args)
         .env("MATARA_URL", url)
-        .env("MATARA_TOKEN", "mtr_test")
+        .env("MATARA_TOKEN", "mtr_test");
+    command
+}
+
+fn matara(url: &str, args: &[&str]) -> Output {
+    matara_command(url, args)
         .stdin(Stdio::null())
         .output()
         .unwrap()
@@ -315,6 +405,12 @@ top_group:
           cost_hint: high
           recommended: true
       skills: [house-rules]
+      mcp_servers:
+        - name: crm
+          url: http://host.docker.internal:8787/mcp
+          headers:
+            Authorization: {secret: crm-token}
+            X-Tenant: acme
     - name: build
       position: 1
   groups:
@@ -395,12 +491,15 @@ fn loads_into_a_fresh_matara_and_exports_the_same_floor() {
         "subagents: false",
         "name: qa",
         "root_station: manager",
+        "secret: crm-token",
+        "X-Tenant: acme",
     ] {
         assert!(yaml.contains(key), "{yaml}");
     }
     for removed in ["pull:", "floor_services:"] {
         assert!(!yaml.contains(removed), "{yaml}");
     }
+    assert_eq!(yaml.matches("mcp_servers:").count(), 1);
     assert!(out.join("skills/house-rules/empty/child").is_dir());
     for path in [
         "stations/manager/job.md",
@@ -434,7 +533,9 @@ fn a_new_revision_is_not_the_default_without_the_flag_and_changes_are_applied() 
 
     put_file(&root, "stations/manager/prompt.md", "You manage better.\n");
     put_file(&root, "skills/house-rules/SKILL.md", "# Updated rules\n");
-    let yaml = FLOOR_YAML
+    let yaml = replace_mcp_servers("")
+        .replace("harness: claude-code", "harness: remote-acp")
+        .replace("          harness_settings: {subagents: false}\n", "")
         .replace("    - name: build\n      position: 1\n", "")
         .replace(
             "        - name: tester\n",
@@ -445,6 +546,11 @@ fn a_new_revision_is_not_the_default_without_the_flag_and_changes_are_applied() 
     assert_eq!(second["default"], false);
     let out = dir.path().join("changed");
     export(&url, &out, second["revision_id"].as_str());
+    assert!(
+        !std::fs::read_to_string(out.join("floor.yaml"))
+            .unwrap()
+            .contains("mcp_servers:")
+    );
     assert_eq!(
         std::fs::read_to_string(out.join("skills/house-rules/SKILL.md")).unwrap(),
         "# Updated rules\n"
@@ -494,4 +600,247 @@ fn rejects_a_folder_for_an_undeclared_station_and_sends_nothing() {
         stderr(&o)
     );
     assert_eq!(state.lock().unwrap().next, 0);
+}
+
+fn replace_mcp_servers(replacement: &str) -> String {
+    let (before, mcp_and_rest) = FLOOR_YAML.split_once("      mcp_servers:").unwrap();
+    let (_, after) = mcp_and_rest.split_once("    - name: build").unwrap();
+    format!("{before}{replacement}    - name: build{after}")
+}
+
+#[test]
+fn rejects_invalid_mcp_declarations_before_connecting() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = floor_folder(dir.path());
+    let default_url = "http://host.docker.internal:8787/mcp";
+    let default_ref = "{secret: crm-token}";
+    for (yaml, field) in [
+        (
+            FLOOR_YAML.replace("name: crm", "name: matara"),
+            "mcp_servers[0].name",
+        ),
+        (
+            FLOOR_YAML.replace(default_url, "http://user@localhost/mcp"),
+            "mcp_servers[0].url",
+        ),
+        (
+            FLOOR_YAML.replace("X-Tenant: acme", "authorization: acme"),
+            "mcp_servers[0].headers",
+        ),
+        (
+            FLOOR_YAML.replace("X-Tenant: acme", "X-Tenant: 42"),
+            "mcp_servers[0].headers",
+        ),
+        (
+            FLOOR_YAML.replace("X-Tenant: acme", "X-Tenant: private-marker-café"),
+            "mcp_servers[0].headers.X-Tenant",
+        ),
+        (
+            FLOOR_YAML.replace("X-Tenant: acme", "Mcp-Session-Id: acme"),
+            "mcp_servers[0].headers",
+        ),
+        (
+            FLOOR_YAML.replace(default_ref, "{secret: crm-token, value: private-marker}"),
+            "mcp_servers[0].headers",
+        ),
+        (
+            FLOOR_YAML.replace("harness: claude-code", "harness: remote-acp"),
+            "mcp_servers",
+        ),
+        (
+            replace_mcp_servers("      mcp_servers: []\n")
+                .replace("harness: claude-code", "harness: remote-acp"),
+            "mcp_servers",
+        ),
+        (
+            replace_mcp_servers("      mcp_servers: null\n"),
+            "mcp_servers",
+        ),
+        (
+            FLOOR_YAML.replace(default_url, &format!("!tag {default_url}")),
+            "mcp_servers[0].url",
+        ),
+    ] {
+        put_file(&root, "floor.yaml", &yaml);
+        let out = load("unusable-address", &root, &[]);
+        let error = stderr(&out);
+        assert!(!out.status.success());
+        assert!(
+            error.contains("Station \"manager\"") && error.contains(field),
+            "{error}"
+        );
+        assert!(!error.contains("private-marker"), "{error}");
+    }
+}
+
+fn secret_input(url: &str, input: &[u8]) -> Output {
+    let mut child = matara_command(
+        url,
+        &[
+            "floor",
+            "secret",
+            "set",
+            "Product Development",
+            "crm-token",
+            "--stdin",
+        ],
+    )
+    .stdin(Stdio::piped())
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped())
+    .spawn()
+    .unwrap();
+    child.stdin.take().unwrap().write_all(input).unwrap();
+    child.wait_with_output().unwrap()
+}
+
+#[test]
+fn manages_floor_secrets_and_pages_through_named_status() {
+    let (url, state) = serve();
+    let dir = tempfile::tempdir().unwrap();
+    let root = floor_folder(dir.path());
+    let yaml = FLOOR_YAML.replace(
+        "X-Tenant: acme",
+        "X-Tenant: acme\n            X-Fallback: {secret: crm-backup}",
+    );
+    put_file(&root, "floor.yaml", &yaml);
+    let loaded = success(load(&url, &root, &[]));
+    let floor = "Product Development";
+    let id = loaded["floor_id"].as_str().unwrap();
+    let revision = loaded["revision_id"].as_str().unwrap();
+
+    let status = matara(&url, &["floor", "secret", "status", floor, "-o", "text"]);
+    assert!(status.status.success(), "{}", stderr(&status));
+    assert_eq!(stdout(&status), "crm-backup\tmissing\ncrm-token\tmissing\n");
+
+    let first = secret_input(&url, "Bearer abc\tdef".as_bytes());
+    assert_eq!(success(first)["data"], metadata("crm-token"));
+    assert_eq!(
+        state.lock().unwrap().secrets[&(id.into(), "crm-token".into())],
+        "Bearer abc\tdef"
+    );
+
+    let secret = dir.path().join("header");
+    std::fs::write(&secret, "Bearer replacement").unwrap();
+    let file = secret.to_str().unwrap();
+    let replace = matara(
+        &url,
+        &[
+            "floor",
+            "secret",
+            "set",
+            id,
+            "crm-token",
+            "--file",
+            file,
+            "-o",
+            "text",
+        ],
+    );
+    assert!(replace.status.success(), "{}", stderr(&replace));
+    assert_eq!(stdout(&replace), format!("crm-token\t{TIMESTAMP}\n"));
+    assert_eq!(
+        state.lock().unwrap().secrets[&(id.into(), "crm-token".into())],
+        "Bearer replacement"
+    );
+    success(matara(
+        &url,
+        &["floor", "secret", "set", id, "crm-backup", "--file", file],
+    ));
+
+    let list = success(matara(&url, &["floor", "secret", "list", id]));
+    assert_eq!(
+        list,
+        json!({"data": [metadata("crm-backup"), metadata("crm-token")]})
+    );
+    let status = success(matara(
+        &url,
+        &["floor", "secret", "status", floor, "--revision", revision],
+    ));
+    assert_eq!(
+        status,
+        json!({"data": [
+            {"name": "crm-backup", "set": true},
+            {"name": "crm-token", "set": true}
+        ]})
+    );
+    let wrong = matara(
+        &url,
+        &[
+            "floor",
+            "secret",
+            "status",
+            floor,
+            "--revision",
+            "unrelated",
+        ],
+    );
+    assert!(!wrong.status.success() && stderr(&wrong).contains("has no Revision"));
+
+    let deleted = success(matara(
+        &url,
+        &["floor", "secret", "delete", id, "crm-token"],
+    ));
+    assert_eq!(deleted, json!({"data": metadata("crm-token")}));
+    let missing = matara(&url, &["floor", "secret", "delete", id, "crm-token"]);
+    assert!(
+        !missing.status.success() && stderr(&missing).contains("404"),
+        "{}",
+        stderr(&missing)
+    );
+    let status = matara(&url, &["floor", "secret", "status", floor, "-o", "text"]);
+    assert!(status.status.success(), "{}", stderr(&status));
+    assert_eq!(stdout(&status), "crm-backup\tset\ncrm-token\tmissing\n");
+}
+
+#[test]
+fn secret_input_failures_do_not_print_values() {
+    let (url, state) = serve();
+    let dir = tempfile::tempdir().unwrap();
+    let root = floor_folder(dir.path());
+    success(load(&url, &root, &[]));
+
+    let newline = secret_input(&url, b"Bearer private-marker\n");
+    assert!(
+        stderr(&newline).contains("422") && stderr(&newline).contains("value"),
+        "{}",
+        stderr(&newline)
+    );
+    let non_ascii = secret_input(&url, "Bearer private-marker-é".as_bytes());
+    assert!(
+        stderr(&non_ascii).contains("value:") && stderr(&non_ascii).contains("ASCII"),
+        "{}",
+        stderr(&non_ascii)
+    );
+    let invalid_utf8 = secret_input(&url, b"private-marker\xff");
+    assert!(
+        stderr(&invalid_utf8).contains("value:") && stderr(&invalid_utf8).contains("ASCII"),
+        "{}",
+        stderr(&invalid_utf8)
+    );
+
+    let cmd = ["floor", "secret", "set", "Product Development", "crm-token"];
+    let outcomes = [
+        newline,
+        non_ascii,
+        invalid_utf8,
+        matara(&url, &[&cmd[..], &["--stdin", "private-marker"]].concat()),
+        matara(&url, &[&cmd[..], &["--stdin=private-marker"]].concat()),
+        matara(
+            &url,
+            &[&cmd[..], &["--stdin", "-o", "private-marker"]].concat(),
+        ),
+        matara(&url, &[&cmd[..], &["--stdin", "--file", "unused"]].concat()),
+        matara(&url, &cmd),
+    ];
+    for outcome in outcomes {
+        assert!(!outcome.status.success());
+        assert!(stdout(&outcome).is_empty());
+        assert!(
+            !stderr(&outcome).contains("private-marker"),
+            "{}",
+            stderr(&outcome)
+        );
+    }
+    assert!(state.lock().unwrap().secrets.is_empty());
 }

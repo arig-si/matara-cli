@@ -7,6 +7,7 @@ mod config;
 mod create;
 mod floor;
 mod floor_def;
+mod floor_secret;
 mod inputs;
 mod money;
 mod review;
@@ -18,13 +19,28 @@ mod work_order;
 
 use std::process::ExitCode;
 
-use clap::{CommandFactory, FromArgMatches, parser::ValueSource};
+use clap::{CommandFactory, FromArgMatches, error::ErrorKind, parser::ValueSource};
 use serde_json::{Value, json};
 
 use cli::{Cli, Command, Connection, FloorCommand, WorkOrderCommand};
 
 fn main() -> ExitCode {
-    let matches = Cli::command().get_matches();
+    let matches = match Cli::command().try_get_matches() {
+        Ok(matches) => matches,
+        Err(error) => {
+            if !matches!(
+                error.kind(),
+                ErrorKind::DisplayHelp | ErrorKind::DisplayVersion
+            ) && is_secret_set()
+            {
+                eprintln!(
+                    "error: use matara floor secret set FLOOR NAME with exactly one of --file PATH or --stdin"
+                );
+                return ExitCode::from(2);
+            }
+            error.exit();
+        }
+    };
     let cli = match Cli::from_arg_matches(&matches) {
         Ok(c) => c,
         Err(e) => e.exit(),
@@ -34,10 +50,9 @@ fn main() -> ExitCode {
         Command::Use { url } => return report(use_address(url)),
         _ => {}
     }
-    let leaf = matches
-        .subcommand()
-        .and_then(|(_, m)| m.subcommand())
-        .map_or(&matches, |(_, m)| m);
+    let leaf = std::iter::successors(Some(&matches), |m| m.subcommand().map(|(_, m)| m))
+        .last()
+        .expect("the root command has matches");
     // `show` and `list` are for reading: text unless -o says otherwise.
     let output = match &cli.command {
         Command::WorkOrder {
@@ -69,6 +84,9 @@ fn main() -> ExitCode {
                         floor::load(&client, args, def, cli.output)
                     }
                     (FloorCommand::Export(args), _) => floor::export(&client, args, cli.output),
+                    (FloorCommand::Secret { command }, _) => {
+                        floor_secret::run(&client, command, cli.output)
+                    }
                     (FloorCommand::Load(_), None) => unreachable!("read above"),
                 };
             }
@@ -194,6 +212,24 @@ fn main() -> ExitCode {
         }
     });
     report(result)
+}
+
+// Clap can quote argument values in errors, sometimes without a command-specific usage line.
+fn is_secret_set() -> bool {
+    let mut args = std::env::args_os().skip(1);
+    ["floor", "secret", "set"].into_iter().all(|word| {
+        while let Some(arg) = args.next() {
+            match arg.to_str() {
+                Some("--url" | "--token" | "--token-file" | "--output" | "-o") => {
+                    args.next();
+                }
+                Some("--") => return false,
+                Some(flag) if flag.starts_with('-') => {}
+                _ => return arg == word,
+            }
+        }
+        false
+    })
 }
 
 fn print_action_result(output: cli::Output, data: Value, message: String) {
