@@ -113,7 +113,7 @@ matara wo create brief.md -f product-development -b 5 -i spec.pdf -i data/ --yes
 
 Give a Markdown file or a folder with `work-order.md` and optional `inputs/`. YAML front matter accepts `floor`, `title`, `budget`, `customer`, `acceptance`, `due` and `profile`. Flags override front matter. The Floor accepts a name or id and falls back to `MATARA_FLOOR`. The first Markdown heading is the default title. The Markdown body is the request.
 
-Give the budget in dollars and cents, using up to two decimal places. `--customer` accepts a person id or an email visible to the submitting token. The submitter receives Questions from the root Station and reviews deliveries. `--due` takes a date in `YYYY-MM-DD` format, and `--profile` selects the root Station's run profile.
+Give the budget in dollars and cents, using up to two decimal places. `--customer` accepts a person id or an email visible to the submitting token. The submitter receives Asks from the root Station and reviews deliveries. `--due` takes a date in `YYYY-MM-DD` format, and `--profile` selects the root Station's run profile.
 
 Each `--input` adds a file or folder and takes precedence over the Work Order folder's `inputs/`. Folder inputs use paths relative to the selected folder as labels. Hidden entries within folders are skipped, and symbolic links are refused. Files are uploaded as multipart data to `POST /floors/{floor}/files` and attached by digest when the CLI submits `POST /orders`.
 
@@ -125,22 +125,24 @@ After creating the Work Order, the CLI monitors it on stderr every two seconds u
 
 ```sh
 matara wo resume <id>
-matara wo answer <question id> --text TEXT
-matara wo answer <question id> --file PATH
+matara wo answer <ASK_ID> --text TEXT
+matara wo answer <ASK_ID> --file PATH
 matara wo answer-approval <approval request id> <action>
 matara wo show <id> [--watch]
 matara wo list [--floor FLOOR] [--all]
 ```
 
-`resume` shows the state, spend, open Questions and waiting ApprovalRequests returned by Matara, polling every two seconds. To answer a Question addressed to you, type its number, enter an answer, then enter a line containing only `.` to send it. To answer an ApprovalRequest, type its choice (such as `a1`), then enter one of the offered actions exactly as shown. Returned work includes the delivery message, attachments and review commands. A push back includes the Floor's reasons and the amend command. Ctrl-C detaches.
+An Ask is a question or a direction sent from one side of a Work Item to the other. It stays open until answered or closed.
 
-`answer` sends the text or the contents of a UTF-8 file as written. It prints a one-line result and exits without opening the interactive view.
+`resume` shows the state, spend, open Asks and waiting ApprovalRequests returned by Matara, polling every two seconds. To answer an Ask addressed to you, type its number, enter an answer, then enter a line containing only `.` to send it. To answer an ApprovalRequest, type its choice (such as `a1`), then enter one of the offered actions exactly as shown. Returned work includes the delivery message, attachments and review commands. A push back includes the Floor's reasons and the amend command. Ctrl-C detaches.
+
+`answer` sends the text or the contents of a UTF-8 file as written. It prints a one-line result and exits without opening the interactive view. With `-o json`, the result contains `ask_id` and `answered: true`.
 
 `answer-approval` sends an action for the ApprovalRequest ID shown by `show` or `resume`. The wire names are `allow_once`, `reject` and `allow_for_work_item`. Matara determines which are offered for each request and reports the available actions if it refuses your choice.
 
-`show` displays state, spend, the Floor's commitment, the item tree, **Needs you**, **Trouble** and **Recent**. The item tree shows Station, state, elapsed time and spend where available. **Needs you** lists waiting ApprovalRequests with their ID, Station, tool, full JSON arguments and offered actions. Trouble reflects what Matara has reported, such as a hold, a runner crash, a wait for infrastructure or a runner that is no longer responding. Recent shows the eight latest selected History events in descending order. `--watch` refreshes every two seconds until the Work Order ends or needs the customer.
+`show` displays state, spend, the Floor's commitment, the item tree, **Needs you**, **Trouble** and **Recent**. The item tree shows Station, state, elapsed time and spend where available. **Needs you** lists open Asks addressed to you and waiting ApprovalRequests with their ID, Station, tool, full JSON arguments and offered actions. Trouble reflects what Matara has reported, such as a hold, a runner crash, a wait for infrastructure or a runner that is no longer responding. Recent shows the eight latest selected History events in descending order. `--watch` refreshes every two seconds until the Work Order ends or needs the customer.
 
-`list` shows the latest 20 Work Orders, newest first, with state, spend, age, title and id. `--all` follows every page. Both `show` and `list` default to text. Use `-o json` for structured output, with one compact object per poll for `show --watch`.
+`list` shows the latest 20 Work Orders, newest first, with state, spend, age, title and id. `--all` follows every page. Both `show` and `list` default to text. Use `-o json` for structured output, with one compact object per poll for `show --watch`. In `show` JSON, Ask entries in `needs_you` have `"kind": "ask"`.
 
 ## Retry or add budget
 
