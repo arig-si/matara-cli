@@ -4,6 +4,10 @@ All notable changes to matara-cli are listed here. The format follows [Keep a Ch
 
 ## [Unreleased]
 
+### Changed
+
+- The Work Order CLI uses Asks, and `matara wo answer -o json` reports `ask_id`. (#11)
+
 ## [0.3.0] - 2026-12-01
 
 ### Added
