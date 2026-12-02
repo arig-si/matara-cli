@@ -113,7 +113,7 @@ matara wo create brief.md -f product-development -b 5 -i spec.pdf -i data/ --yes
 
 Give a Markdown file or a folder with `work-order.md` and optional `inputs/`. YAML front matter accepts `floor`, `title`, `budget`, `customer`, `acceptance`, `due` and `profile`. Flags override front matter. The Floor accepts a name or id and falls back to `MATARA_FLOOR`. The first Markdown heading is the default title. The Markdown body is the request.
 
-Give the budget in dollars and cents, using up to two decimal places. `--customer` accepts a person id or an email visible to the submitting token. The submitter receives Asks from the root Station and reviews deliveries. An Ask can carry a question or a request for direction. `--due` takes a date in `YYYY-MM-DD` format, and `--profile` selects the root Station's run profile.
+Give the budget in dollars and cents, using up to two decimal places. `--customer` accepts a person id or an email visible to the submitting token. The submitter receives Asks from the root Station and reviews deliveries. An Ask can carry a question or a direction. `--due` takes a date in `YYYY-MM-DD` format, and `--profile` selects the root Station's run profile.
 
 Each `--input` adds a file or folder and takes precedence over the Work Order folder's `inputs/`. Folder inputs use paths relative to the selected folder as labels. Hidden entries within folders are skipped, and symbolic links are refused. Files are uploaded as multipart data to `POST /floors/{floor}/files` and attached by digest when the CLI submits `POST /orders`.
 

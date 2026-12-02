@@ -249,9 +249,9 @@ fn watches_the_tree_until_an_ask_is_addressed_to_the_caller() {
                 assert!(!kinds.split(',').any(|requested| requested == "ask_closed"));
                 ok(json!([
                     {"kind":"ask_answered","work_item_id":"root","at":"2026-11-29T12:05:00Z",
-                     "actor":{"name":"owner@example.com"},"detail":{"ask_id":"earlier","answer":"Use port 42."}},
+                     "actor":{"name":"owner@example.com"},"detail":{"ask_id":"earlier","answer":"Configured port 42."}},
                     {"kind":"ask_asked","work_item_id":"root","at":"2026-11-29T12:04:00Z",
-                     "actor":{"name":"Planner"},"detail":{"ask_id":"earlier","text":"Which question came first?"}},
+                     "actor":{"name":"Planner"},"detail":{"ask_id":"earlier","text":"Use port 42."}},
                     {"kind":"approval_request_closed","work_item_id":"child","at":"2026-11-29T12:03:00Z",
                      "actor":{"name":"build"},"detail":{"tool_name":"write_file","close_reason":"callback_lost"}},
                     {"kind":"approval_request_answered","work_item_id":"child","at":"2026-11-29T12:02:00Z",
@@ -299,8 +299,8 @@ fn watches_the_tree_until_an_ask_is_addressed_to_the_caller() {
     assert_eq!(
         sentences,
         [
-            "owner@example.com answered a question: Use port 42.",
-            "Planner asked a question about “Example”: Which question came first?",
+            "owner@example.com answered an Ask: Configured port 42.",
+            "Planner made an Ask about “Example”: Use port 42.",
             "build closed an approval request for “Implement it” · write_file · callback lost.",
             "owner@example.com answered an approval request for “Implement it” · read_file · Allow for this Work Item.",
             "build requested approval for “Implement it” · read_file.",

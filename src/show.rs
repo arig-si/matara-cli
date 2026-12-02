@@ -496,8 +496,8 @@ fn sentence(
         "paused" => format!("{item} was paused: the budget ran out."),
         "resumed" => format!("{item} was resumed."),
         "cancelled" => format!("{actor} cancelled {item}."),
-        "ask_asked" => format!("{actor} asked a question about {item}: {}", first("text")),
-        "ask_answered" => format!("{actor} answered a question: {}", first("answer")),
+        "ask_asked" => format!("{actor} made an Ask about {item}: {}", first("text")),
+        "ask_answered" => format!("{actor} answered an Ask: {}", first("answer")),
         "approval_request_raised" => approval("requested approval for", ""),
         "approval_request_answered" => {
             let action = shown(d, "action");
