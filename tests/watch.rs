@@ -16,6 +16,15 @@ use std::{
 
 #[test]
 fn sends_the_answer_and_displays_the_delivery() {
+    resume_and_answer(false);
+}
+
+#[test]
+fn looks_up_an_already_answered_ask_and_preserves_the_draft() {
+    resume_and_answer(true);
+}
+
+fn resume_and_answer(conflict: bool) {
     let answered = Arc::new(AtomicBool::new(false));
     let state = answered.clone();
     let url = server(move |method, uri, body| {
@@ -35,7 +44,7 @@ fn sends_the_answer_and_displays_the_delivery() {
             ("GET", "/rest/v1/revisions/rev/stations?limit=100") => {
                 ok(json!([{"id":"s","name":"planner"}]))
             }
-            ("GET", "/rest/v1/orders/order/questions?state=open&addressed_to=me&limit=100") => {
+            ("GET", "/rest/v1/orders/order/asks?state=open&addressed_to=me&limit=100") => {
                 ok(if done {
                     json!([])
                 } else {
@@ -44,13 +53,33 @@ fn sends_the_answer_and_displays_the_delivery() {
                 })
             }
             ("GET", "/rest/v1/approval-requests?work_order_id=order&limit=100") => ok(json!([])),
-            ("PUT", "/rest/v1/questions/q/answer") => {
+            ("PUT", "/rest/v1/asks/q/answer") => {
                 assert_eq!(
                     serde_json::from_slice::<Value>(body).unwrap(),
                     json!({"answer":"Use 42.\nThanks!"})
                 );
                 state.store(true, Ordering::Relaxed);
-                ok(json!({"id":"q","state":"answered"}))
+                if conflict {
+                    json_response(
+                        StatusCode::CONFLICT,
+                        json!({"errors":{"detail":"Ask was already answered"}}),
+                    )
+                } else {
+                    ok(json!({"id":"q","state":"answered"}))
+                }
+            }
+            ("GET", "/rest/v1/orders/order/asks?state=answered&limit=100") if conflict => {
+                json_response(
+                    StatusCode::OK,
+                    json!({
+                        "data":[{"id":"another","answer":"Not this one."}], "next_after":"another"
+                    }),
+                )
+            }
+            ("GET", "/rest/v1/orders/order/asks?state=answered&limit=100&after=another")
+                if conflict =>
+            {
+                ok(json!([{"id":"q","answer":"Use 43."}]))
             }
             _ => panic!("unexpected {method} {uri}"),
         }
@@ -72,16 +101,82 @@ fn sends_the_answer_and_displays_the_delivery() {
     assert!(output.status.success(), "{stderr}");
     assert!(answered.load(Ordering::Relaxed));
     assert!(
-        stderr.contains("planner asks, and waits for the answer")
-            && stderr.contains("Answer to Question 1 sent."),
+        stderr.contains("planner asks, and waits for the answer"),
         "{stderr}"
     );
+    assert!(stderr.contains("Open Asks (1)"), "{stderr}");
+    if conflict {
+        assert!(
+            stderr.contains("Ask 1 was already answered:\n    Use 43."),
+            "{stderr}"
+        );
+        assert!(
+            stderr.contains("Your answer to Ask 1 was:\n    Use 42.\n    Thanks!"),
+            "{stderr}"
+        );
+    } else {
+        assert!(stderr.contains("Answer to Ask 1 sent."), "{stderr}");
+    }
     assert!(
         stderr.contains("Returned for review.")
             && stderr.contains("app.bundle")
             && stderr.contains("/floors/floor/files/digest"),
         "{stderr}"
     );
+}
+
+#[test]
+fn answers_an_ask_directly_from_text_or_a_utf8_file() {
+    const TEXT: &str = "Use port 42.";
+    const FILE_TEXT: &str = "Use port 43.\nThanks ☃!\n";
+    let url = server(|method, uri, body| {
+        assert_eq!(method, "PUT");
+        let answer = match uri {
+            "/rest/v1/asks/ask%2Ftext/answer" => TEXT,
+            "/rest/v1/asks/ask-file/answer" => FILE_TEXT,
+            _ => panic!("unexpected {uri}"),
+        };
+        assert_eq!(
+            serde_json::from_slice::<Value>(body).unwrap(),
+            json!({"answer":answer})
+        );
+        ok(json!({}))
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("answer.txt");
+    std::fs::write(&path, FILE_TEXT).unwrap();
+    for (id, flag, value) in [
+        ("ask/text", "--text", TEXT),
+        ("ask-file", "--file", path.to_str().unwrap()),
+    ] {
+        let output = matara(&url, &["answer", id, flag, value, "-o", "json"])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(
+            serde_json::from_slice::<Value>(&output.stdout).unwrap(),
+            json!({"ask_id":id,"answered":true})
+        );
+    }
+    let output = matara(&url, &["answer", "ask/text", "--text", TEXT, "-o", "text"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout).trim(),
+        "Answered Ask ask/text."
+    );
+
+    let help = matara(&url, &["answer", "--help"]).output().unwrap();
+    assert!(help.status.success(), "{help:?}");
+    let help = String::from_utf8_lossy(&help.stdout);
+    for phrase in ["Answer an Ask", "<ASK_ID>", "--text", "--file"] {
+        assert!(help.contains(phrase), "{help}");
+    }
 }
 
 #[test]
@@ -93,7 +188,7 @@ fn shows_the_root_push_back_and_stops() {
                 "id":"order","root_item_id":"root","state":"pushed_back","title":"Example","revision_id":"rev"
             })),
             "/rest/v1/items/root" => ok(json!({"id":"root","push_back_count":2})),
-            "/rest/v1/orders/order/questions?state=open&addressed_to=me&limit=100"
+            "/rest/v1/orders/order/asks?state=open&addressed_to=me&limit=100"
             | "/rest/v1/revisions/rev/stations?limit=100"
             | "/rest/v1/approval-requests?work_order_id=order&limit=100" => ok(json!([])),
             "/rest/v1/orders/order/history?kind=pushed_back&limit=100" => json_response(
@@ -165,8 +260,8 @@ fn answers_the_displayed_approval_while_paused_or_held() {
             ("GET", "/rest/v1/orders/order/items?limit=100") => ok(json!([root])),
             (
                 "GET",
-                "/rest/v1/orders/order/questions?state=open&addressed_to=me&limit=100"
-                | "/rest/v1/orders/order/questions?state=open&limit=100"
+                "/rest/v1/orders/order/asks?state=open&addressed_to=me&limit=100"
+                | "/rest/v1/orders/order/asks?state=open&limit=100"
                 | "/rest/v1/revisions/rev/stations?limit=100"
                 | "/rest/v1/floors?limit=100"
                 | "/rest/v1/floors/floor/revisions?limit=100",

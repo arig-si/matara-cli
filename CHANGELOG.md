@@ -4,6 +4,10 @@ All notable changes to matara-cli are listed here. The format follows [Keep a Ch
 
 ## [Unreleased]
 
+### Changed
+
+- Show Asks (questions or directions) in Work Order views and use `ask_id` in `matara wo answer` JSON output.
+
 ## [0.3.0] - 2026-12-01
 
 ### Added
