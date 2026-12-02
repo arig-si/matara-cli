@@ -1,4 +1,4 @@
-//! Follow a Work Order on stderr, and answer Questions and ApprovalRequests while attached with `wo resume`.
+//! Follow a Work Order on stderr, and answer Asks and ApprovalRequests while attached with `wo resume`.
 
 use std::{
     io::BufRead,
@@ -18,13 +18,13 @@ use crate::{
     },
     term::printable,
     work_order::{
-        ApprovalRequest, answer_approval, answer_question, open_questions, order, root_events,
+        ApprovalRequest, answer_approval, answer_ask, open_asks, order, root_events,
         waiting_approvals,
     },
 };
 
 #[derive(PartialEq)]
-struct Question {
+struct Ask {
     id: String,
     text: String,
     asked_by: String,
@@ -51,7 +51,7 @@ struct View {
     state: String,
     budget_nano: i64,
     spent_nano: i64,
-    questions: Vec<Question>,
+    asks: Vec<Ask>,
     approvals: Vec<ApprovalRequest>,
     approval_waiting: bool,
     returned: Option<Returned>,
@@ -73,7 +73,7 @@ impl View {
         }
         matches!(self.state.as_str(), "in_review" | "pushed_back" | "paused")
             || self.hold.is_some()
-            || (!can_answer && !self.questions.is_empty())
+            || (!can_answer && !self.asks.is_empty())
     }
 }
 
@@ -90,7 +90,7 @@ fn fetch(
     let root = text(&wo, "root_item_id");
     let item = client.get(&format!("/items/{}", encode(root)))?;
     let item = &item["data"];
-    let questions = open_questions(client, id, true)?;
+    let asks = open_asks(client, id, true)?;
     let stations = stations.get_or_insert_with(|| station_names(client, text(&wo, "revision_id")));
     let state = text(&wo, "state");
     let returned = if state == "in_review" {
@@ -133,9 +133,9 @@ fn fetch(
         state: state.to_owned(),
         budget_nano: wo["budget_nano"].as_i64().unwrap_or_default(),
         spent_nano: wo["spent_nano"].as_i64().unwrap_or_default(),
-        questions: questions
+        asks: asks
             .iter()
-            .map(|q| Question {
+            .map(|q| Ask {
                 id: text(q, "id").to_owned(),
                 text: printable(text(q, "text")),
                 asked_by: stations
@@ -206,11 +206,11 @@ fn render(v: &View, can_answer: bool) -> String {
             id = printable(&v.id)
         ));
     }
-    if v.questions.is_empty() {
-        s.push_str("\nNo open Questions.\n");
+    if v.asks.is_empty() {
+        s.push_str("\nNo open Asks.\n");
     } else {
-        s.push_str(&format!("\nOpen Questions ({}):\n", v.questions.len()));
-        for (n, q) in v.questions.iter().enumerate() {
+        s.push_str(&format!("\nOpen Asks ({}):\n", v.asks.len()));
+        for (n, q) in v.asks.iter().enumerate() {
             let waits = if q.wait {
                 ", and waits for the answer"
             } else {
@@ -220,7 +220,7 @@ fn render(v: &View, can_answer: bool) -> String {
             s.push_str(&format!("{}\n", indent(&q.text, "    ")));
         }
         if can_answer {
-            s.push_str("Type a Question's number and Enter to answer it.\n");
+            s.push_str("Type an Ask's number and Enter to answer it.\n");
         } else {
             s.push_str(&format!(
                 "To answer, run matara wo resume {}\n",
@@ -268,7 +268,7 @@ enum Input {
 }
 
 struct Draft {
-    question: String,
+    ask_id: String,
     number: usize,
     lines: Vec<String>,
 }
@@ -278,7 +278,7 @@ impl Draft {
         let text = self.lines.join("\n");
         if !text.trim().is_empty() {
             eprintln!(
-                "Your answer to Question {} was:\n{}",
+                "Your answer to Ask {} was:\n{}",
                 self.number,
                 indent(&printable(&text), "    ")
             );
@@ -335,7 +335,7 @@ pub fn run(client: &Client, id: &str, mut can_answer: bool) -> Result<(), String
                 if let Some(draft) = draft.take() {
                     draft.preserve();
                 }
-                if !view.questions.is_empty() || !view.approvals.is_empty() {
+                if !view.asks.is_empty() || !view.approvals.is_empty() {
                     eprint!("{}", render(&view, can_answer));
                 }
             }
@@ -453,16 +453,17 @@ fn answer_line(client: &Client, view: &View, draft: &mut Option<Draft>, line: &s
             eprintln!("Nothing was sent.");
             return false;
         }
-        match answer_question(client, &current.question, &answer) {
-            Ok(_) => eprintln!("Answer to Question {} sent.", current.number),
+        match answer_ask(client, &current.ask_id, &answer) {
+            Ok(_) => eprintln!("Answer to Ask {} sent.", current.number),
             Err(Error::Refused(p)) if p.status == 409 => {
-                let path = format!("/orders/{}/questions?state=answered", encode(&view.id));
-                let answered = client.list(&path).ok().and_then(|questions| {
-                    questions.into_iter().find(|q| q["id"] == current.question)
-                });
+                let path = format!("/orders/{}/asks?state=answered", encode(&view.id));
+                let answered = client
+                    .list(&path)
+                    .ok()
+                    .and_then(|asks| asks.into_iter().find(|q| q["id"] == current.ask_id));
                 if let Some(q) = answered {
                     eprintln!(
-                        "Question {} was already answered:\n{}",
+                        "Ask {} was already answered:\n{}",
                         current.number,
                         indent(&printable(text(&q, "answer")), "    ")
                     );
@@ -482,28 +483,25 @@ fn answer_line(client: &Client, view: &View, draft: &mut Option<Draft>, line: &s
     if line.trim().is_empty() {
         return false;
     }
-    if let Some((number, question)) = line
+    if let Some((number, ask)) = line
         .trim()
         .parse::<usize>()
         .ok()
-        .and_then(|n| view.questions.get(n.checked_sub(1)?).map(|q| (n, q)))
+        .and_then(|n| view.asks.get(n.checked_sub(1)?).map(|q| (n, q)))
     {
         eprintln!(
-            "\nAnswering Question {number}:\n{}\nType the answer. A line holding only . sends it.",
-            indent(&question.text, "    ")
+            "\nAnswering Ask {number}:\n{}\nType the answer. A line holding only . sends it.",
+            indent(&ask.text, "    ")
         );
         *draft = Some(Draft {
-            question: question.id.clone(),
+            ask_id: ask.id.clone(),
             number,
             lines: Vec::new(),
         });
-    } else if view.questions.is_empty() {
-        eprintln!("There is no open Question to answer.");
+    } else if view.asks.is_empty() {
+        eprintln!("There is no open Ask to answer.");
     } else {
-        eprintln!(
-            "Type the number of a Question, 1 to {}.",
-            view.questions.len()
-        );
+        eprintln!("Type the number of an Ask, 1 to {}.", view.asks.len());
     }
     false
 }

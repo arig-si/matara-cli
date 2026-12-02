@@ -45,7 +45,7 @@ fn shows_a_setup_failure_as_held_with_its_exact_authorized_tail() {
             ])),
             _ if uri.contains("/floors?")
                 || uri.contains("/revisions?")
-                || uri.contains("/questions?")
+                || uri.contains("/asks?")
                 || uri.contains("/approval-requests?")
                 || uri.contains("/history?") =>
             {
@@ -144,7 +144,7 @@ fn shows_image_rejection_reasons_and_item_retry_commands_in_show_and_watch() {
             }
             _ if uri.contains("/floors?")
                 || uri.contains("/revisions?")
-                || uri.contains("/questions?")
+                || uri.contains("/asks?")
                 || uri.contains("/approval-requests?")
                 || uri.contains("/history?") =>
             {
@@ -201,7 +201,7 @@ fn shows_image_rejection_reasons_and_item_retry_commands_in_show_and_watch() {
 }
 
 #[test]
-fn watches_the_tree_until_a_question_is_addressed_to_the_caller() {
+fn watches_the_tree_until_an_ask_is_addressed_to_the_caller() {
     let polls = Arc::new(AtomicUsize::new(0));
     let count = polls.clone();
     let url = server(move |method, uri, _| {
@@ -222,11 +222,11 @@ fn watches_the_tree_until_a_question_is_addressed_to_the_caller() {
             }
             "/rest/v1/floors?limit=100" => ok(json!([{"id":"floor","name":"product"}])),
             "/rest/v1/floors/floor/revisions?limit=100" => ok(json!([{"id":"rev","number":7}])),
-            "/rest/v1/orders/order/questions?state=open&limit=100" => ok(json!([
+            "/rest/v1/orders/order/asks?state=open&limit=100" => ok(json!([
                 {"id":"internal","item_id":"child","asking_station_id":"build",
                  "asked_to":{"kind":"station","id":"plan"},"wait":true,"text":"Which branch?"}
             ])),
-            "/rest/v1/orders/order/questions?state=open&addressed_to=me&limit=100" => {
+            "/rest/v1/orders/order/asks?state=open&addressed_to=me&limit=100" => {
                 ok(if count.fetch_add(1, Ordering::Relaxed) == 0 {
                     json!([])
                 } else {
@@ -238,13 +238,20 @@ fn watches_the_tree_until_a_question_is_addressed_to_the_caller() {
             path if path.starts_with("/rest/v1/orders/order/history?order=desc&limit=8&kind=") => {
                 let kinds = path.split_once("&kind=").unwrap().1;
                 for kind in [
+                    "ask_asked",
+                    "ask_answered",
                     "approval_request_raised",
                     "approval_request_answered",
                     "approval_request_closed",
                 ] {
                     assert!(kinds.split(',').any(|requested| requested == kind));
                 }
+                assert!(!kinds.split(',').any(|requested| requested == "ask_closed"));
                 ok(json!([
+                    {"kind":"ask_answered","work_item_id":"root","at":"2026-11-29T12:05:00Z",
+                     "actor":{"name":"owner@example.com"},"detail":{"ask_id":"earlier","answer":"Use port 42."}},
+                    {"kind":"ask_asked","work_item_id":"root","at":"2026-11-29T12:04:00Z",
+                     "actor":{"name":"Planner"},"detail":{"ask_id":"earlier","text":"Which question came first?"}},
                     {"kind":"approval_request_closed","work_item_id":"child","at":"2026-11-29T12:03:00Z",
                      "actor":{"name":"build"},"detail":{"tool_name":"write_file","close_reason":"callback_lost"}},
                     {"kind":"approval_request_answered","work_item_id":"child","at":"2026-11-29T12:02:00Z",
@@ -279,6 +286,7 @@ fn watches_the_tree_until_a_question_is_addressed_to_the_caller() {
     assert_eq!(rows[1]["commitment"], "A plan");
     assert_eq!(rows[1]["items"][1]["depth"], 1);
     assert_eq!(rows[1]["items"][1]["station"], "build");
+    assert_eq!(rows[1]["needs_you"][0]["kind"], "ask");
     assert_eq!(rows[1]["needs_you"][0]["text"], "Which port?");
     assert_eq!(rows[1]["percent_spent"], 25);
     assert_eq!(rows[1]["trouble"].as_array().unwrap().len(), 2);
@@ -291,6 +299,8 @@ fn watches_the_tree_until_a_question_is_addressed_to_the_caller() {
     assert_eq!(
         sentences,
         [
+            "owner@example.com answered a question: Use port 42.",
+            "Planner asked a question about “Example”: Which question came first?",
             "build closed an approval request for “Implement it” · write_file · callback lost.",
             "owner@example.com answered an approval request for “Implement it” · read_file · Allow for this Work Item.",
             "build requested approval for “Implement it” · read_file.",
