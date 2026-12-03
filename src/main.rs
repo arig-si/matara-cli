@@ -4,6 +4,7 @@ mod api;
 mod archive;
 mod cli;
 mod config;
+mod config_migration;
 mod create;
 mod extension;
 mod floor;
@@ -48,7 +49,7 @@ fn main() -> ExitCode {
     };
     match &cli.command {
         Command::Docker { command } => return report(stack::run(command)),
-        Command::Use { url } => return report(use_address(url)),
+        Command::Use { name } => return report(use_target(name)),
         _ => {}
     }
     let leaf = std::iter::successors(Some(&matches), |m| m.subcommand().map(|(_, m)| m))
@@ -256,12 +257,12 @@ fn text_or_file(
     }
 }
 
-/// `matara use <url>`: the address the other commands talk to when none is given.
-fn use_address(url: &str) -> Result<(), String> {
+/// `matara use <target>`: the target the other commands talk to when no address is given.
+fn use_target(name: &str) -> Result<(), String> {
     let mut saved = config::load()?;
-    saved.switch_to(url)?;
+    let url = saved.switch_to(name)?.url.clone();
     config::save(&saved)?;
-    eprintln!("Now using {}", config::target_key(url));
+    eprintln!("Now using {name} ({url})");
     Ok(())
 }
 
@@ -275,14 +276,25 @@ fn report(result: Result<(), String>) -> ExitCode {
     }
 }
 
-/// The address and token, from flags, then the environment. Then the config file that `matara docker up` writes.
+/// The address and token, from flags, then the environment. Then the targets in the config file.
 fn connect(c: &Connection, token_from_env: bool) -> Result<api::Client, String> {
     let saved = config::load()?;
-    let url = c.url.as_deref().or(saved.current.as_deref()).ok_or(
-        "no Matara address: pass --url, e.g. --url https://matara.example.com, or set MATARA_URL",
-    )?;
+    let target = match &c.url {
+        Some(url) => saved.target_for(url),
+        None => saved.current_target()?,
+    };
+    let url = c
+        .url
+        .as_deref()
+        .or(target.map(|(_, t)| t.url.as_str()))
+        .ok_or(
+            "no Matara address: pass --url, e.g. --url https://matara.example.com, or set MATARA_URL",
+        )?;
     let key = config::target_key(url);
-    let base = if saved.docker.as_deref() == Some(key.as_str()) && key.starts_with("http://") {
+    let docker = saved.targets.get(config::DOCKER_TARGET);
+    let base = if docker.is_some_and(|t| config::target_key(&t.url) == key)
+        && key.starts_with("http://")
+    {
         // Older stacks may still have their former HTTP address saved here.
         format!("{key}/rest/v1")
     } else {
@@ -305,9 +317,9 @@ fn connect(c: &Connection, token_from_env: bool) -> Result<api::Client, String> 
             t
         }
         (Some(t), None) => t.trim().to_owned(),
-        // A saved token goes only to the address it was saved for.
-        (None, None) => match saved.token_for(url) {
-            Some(t) => t.to_owned(),
+        // A target's token goes only to that target's address.
+        (None, None) => match target {
+            Some((name, t)) => t.token(name)?,
             None => {
                 return Err(format!(
                     "no access token for {url}: set MATARA_TOKEN, or pass --token-file with a file holding it"

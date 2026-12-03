@@ -207,11 +207,23 @@ fn up_saves_the_token_privately_and_twice_changes_nothing() {
 
     let saved = home.join(".config/matara/config.yaml");
     let config = std::fs::read_to_string(&saved).unwrap();
-    assert!(
-        config.contains(&format!("http://localhost:{port}")) && config.contains("mtr_owner_secret")
-    );
-    assert_eq!(mode(&saved), 0o600);
     let local = home.join(".matara/docker");
+    let owner_token = local.join("secrets/owner-token");
+    let yaml: serde_norway::Value = serde_norway::from_str(&config).unwrap();
+    assert_eq!(yaml["current"].as_str(), Some("docker"));
+    let target = &yaml["targets"]["docker"];
+    assert_eq!(
+        target["url"].as_str(),
+        Some(format!("http://localhost:{port}").as_str())
+    );
+    assert_eq!(target["token_file"].as_str(), owner_token.to_str());
+    assert!(!config.contains("mtr_"), "{config}");
+    assert_eq!(mode(&saved), 0o600);
+    assert_eq!(mode(&owner_token), 0o600);
+    assert_eq!(
+        std::fs::read_to_string(&owner_token).unwrap().trim(),
+        "mtr_owner_secret"
+    );
     let compose = std::fs::read_to_string(local.join("compose.yaml")).unwrap();
     let yaml: serde_norway::Value = serde_norway::from_str(&compose).unwrap();
     let services = yaml["services"].as_mapping().unwrap();
@@ -310,6 +322,9 @@ fn down_keeps_the_data_unless_asked_and_deleting_needs_a_yes() {
         .output()
         .unwrap();
     assert!(yes.status.success());
+    for file in ["owner-password", "owner-token", "runtime-token"] {
+        assert!(!home.join(".matara/docker/secrets").join(file).exists());
+    }
     assert!(
         std::fs::read_to_string(tmp.path().join("calls"))
             .unwrap()
@@ -359,8 +374,9 @@ fn a_saved_token_is_never_sent_to_another_address() {
     let url = format!("http://127.0.0.1:{}", other.local_addr().unwrap().port());
     config_with(
         &home,
-        "current: http://localhost:1\ndocker: http://localhost:1\ntargets:\n  http://localhost:1: mtr_secret\n",
+        "current: docker\ntargets:\n  docker:\n    url: http://localhost:1\n    token_file: token\n",
     );
+    std::fs::write(home.join(".config/matara/token"), "mtr_secret\n").unwrap();
 
     let o = Command::new(env!("CARGO_BIN_EXE_matara"))
         .args(["wo", "resume", "x", "--url", &url])
@@ -381,7 +397,7 @@ fn a_saved_token_is_never_sent_to_another_address() {
         "something connected to the other address"
     );
 
-    // `matara use` switches only to an address that has a token.
+    // `matara use` switches only to a saved target.
     let switch = |to: &str| {
         Command::new(env!("CARGO_BIN_EXE_matara"))
             .args(["use", to])
@@ -391,8 +407,8 @@ fn a_saved_token_is_never_sent_to_another_address() {
             .output()
             .unwrap()
     };
-    assert!(!switch(&url).status.success());
-    assert!(switch("http://localhost:1/").status.success());
+    assert!(!switch("elsewhere").status.success());
+    assert!(switch("docker").status.success());
 }
 
 #[test]
@@ -403,19 +419,45 @@ fn up_does_not_take_over_another_saved_address() {
     let home = tmp.path().join("home");
     config_with(
         &home,
-        "current: https://matara.example.com\ntargets:\n  https://matara.example.com: mtr_remote\n",
+        "current: production\ntargets:\n  production:\n    url: https://matara.example.com\n    token_file: production-token\n",
     );
     let o = matara(&home, &bin, port, &["up"]);
     assert!(o.status.success(), "{}", text(&o));
-    assert!(
-        text(&o).contains(&format!("matara use http://localhost:{port}")),
-        "{}",
-        text(&o)
-    );
+    assert!(text(&o).contains("matara use docker"), "{}", text(&o));
     let config = std::fs::read_to_string(home.join(".config/matara/config.yaml")).unwrap();
     assert!(
-        config.contains("current: https://matara.example.com") && config.contains("mtr_remote"),
+        config.contains("current: production") && config.contains("production-token"),
         "{config}"
+    );
+}
+
+#[test]
+fn up_takes_over_the_login_of_a_config_in_the_old_format() {
+    let tmp = tempfile::tempdir().unwrap();
+    let port = start_matara();
+    let bin = fake_docker(tmp.path());
+    let home = tmp.path().join("home");
+    config_with(
+        &home,
+        &format!(
+            "current: http://localhost:{port}\ndocker: http://localhost:{port}\ntargets:\n  http://localhost:{port}: mtr_owner_secret\n"
+        ),
+    );
+    let o = matara(&home, &bin, port, &["up"]);
+    assert!(o.status.success(), "{}", text(&o));
+    assert!(!text(&o).contains("mtr_"), "{}", text(&o));
+    let config = std::fs::read_to_string(home.join(".config/matara/config.yaml")).unwrap();
+    assert!(
+        config.contains("current: docker") && config.contains("secrets/owner-token"),
+        "{config}"
+    );
+    let calls = std::fs::read_to_string(tmp.path().join("calls")).unwrap();
+    assert!(!calls.contains("bin/first-owner"), "{calls}");
+    assert_eq!(
+        std::fs::read_to_string(home.join(".matara/docker/secrets/owner-token"))
+            .unwrap()
+            .trim(),
+        "mtr_owner_secret"
     );
 }
 

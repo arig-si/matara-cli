@@ -1,5 +1,6 @@
-//! The CLI's own config file: the address and token that later commands use when no flag or variable gives them.
-//! `matara docker up` writes it; it is private to the user (mode 0600).
+//! The CLI's own config file: the named targets that later commands use when no flag or variable gives an address
+//! and a token. Each token is kept in its own file; the config holds only its path.
+//! `matara docker up` writes the `docker` target. The config is private to the user (mode 0600).
 
 use std::{
     collections::BTreeMap,
@@ -10,43 +11,109 @@ use std::{
 
 use serde::{Deserialize, Serialize};
 
-/// The addresses of Matara this machine has a token for, and which one `matara` talks to when no flag or variable
-/// names one. A token is only ever sent to the address it is saved under.
+use crate::config_migration;
+
+/// The name of the target for the Matara that `matara docker up` runs.
+pub const DOCKER_TARGET: &str = "docker";
+
+/// The Mataras this machine has a token for, and which one `matara` talks to when no flag or variable names one.
+/// A token is only ever sent to the address of its own target.
 #[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Config {
-    /// The address used when none is given.
+    /// The name of the target used when no address is given.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub current: Option<String>,
-    /// The address of the Matara that `matara docker up` runs, whatever port it has now.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub docker: Option<String>,
     #[serde(default)]
-    pub targets: BTreeMap<String, String>,
+    pub targets: BTreeMap<String, Target>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Target {
+    pub url: String,
+    /// The file holding the access token. A relative path starts at the config file's folder.
+    pub token_file: PathBuf,
 }
 
 /// The address without a trailing slash or `/rest/v1`, so `https://m.example.com/` and
-/// `https://m.example.com/rest/v1` are one target.
+/// `https://m.example.com/rest/v1` are one address.
 pub fn target_key(url: &str) -> String {
     let u = url.trim().trim_end_matches('/');
     u.strip_suffix("/rest/v1").unwrap_or(u).to_owned()
 }
 
 impl Config {
-    pub fn token_for(&self, url: &str) -> Option<&str> {
-        self.targets.get(&target_key(url)).map(String::as_str)
+    /// The target used when no address is given.
+    pub fn current_target(&self) -> Result<Option<(&str, &Target)>, String> {
+        let Some(name) = &self.current else {
+            return Ok(None);
+        };
+        match self.targets.get(name) {
+            Some(target) => Ok(Some((name, target))),
+            None => Err(format!(
+                "the config names {name:?} as current, but has no target of that name; {}",
+                self.names()
+            )),
+        }
     }
 
-    /// Makes `url` the address used when none is given; it must have a token.
-    pub fn switch_to(&mut self, url: &str) -> Result<(), String> {
+    /// The target for this address. When several have it, the current one wins, then `docker`.
+    pub fn target_for(&self, url: &str) -> Option<(&str, &Target)> {
         let key = target_key(url);
-        if !self.targets.contains_key(&key) {
-            return Err(format!(
-                "no token is saved for {key}; the addresses with one are: {}",
-                self.targets.keys().cloned().collect::<Vec<_>>().join(", ")
-            ));
+        let matches = |(_, t): &(&String, &Target)| target_key(&t.url) == key;
+        [self.current.as_deref(), Some(DOCKER_TARGET)]
+            .into_iter()
+            .flatten()
+            .filter_map(|name| self.targets.get_key_value(name))
+            .find(matches)
+            .or_else(|| self.targets.iter().find(matches))
+            .map(|(name, target)| (name.as_str(), target))
+    }
+
+    /// Makes the target `name` the one used when no address is given.
+    pub fn switch_to(&mut self, name: &str) -> Result<&Target, String> {
+        let Some(target) = self.targets.get(name) else {
+            return Err(format!("there is no target {name:?}; {}", self.names()));
+        };
+        self.current = Some(name.to_owned());
+        Ok(target)
+    }
+
+    fn names(&self) -> String {
+        if self.targets.is_empty() {
+            return "no targets are saved".to_owned();
         }
-        self.current = Some(key);
-        Ok(())
+        format!(
+            "the targets are: {}",
+            self.targets.keys().cloned().collect::<Vec<_>>().join(", ")
+        )
+    }
+}
+
+impl Target {
+    /// Reads the token from this target's file.
+    pub fn token(&self, name: &str) -> Result<String, String> {
+        let file = if self.token_file.is_absolute() {
+            self.token_file.clone()
+        } else {
+            path()?.with_file_name("").join(&self.token_file)
+        };
+        let hint = if name == DOCKER_TARGET {
+            "; run `matara docker up`"
+        } else {
+            ""
+        };
+        read_token(&file)
+            .and_then(|token| token.ok_or_else(|| format!("{}: no token there", file.display())))
+            .map_err(|e| format!("target {name:?}: token file {e}{hint}"))
+    }
+}
+
+/// The token in `file`, or nothing when the file is missing or empty.
+pub fn read_token(file: &Path) -> Result<Option<String>, String> {
+    match std::fs::read_to_string(file) {
+        Ok(text) => Ok(Some(text.trim().to_owned()).filter(|t| !t.is_empty())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(format!("{}: {e}", file.display())),
     }
 }
 
@@ -72,7 +139,10 @@ pub fn home() -> Result<PathBuf, String> {
 pub fn load() -> Result<Config, String> {
     let path = path()?;
     match std::fs::read_to_string(&path) {
-        Ok(text) => serde_norway::from_str(&text).map_err(|e| format!("{}: {e}", path.display())),
+        Ok(text) => match config_migration::migrate(&path, &text)? {
+            Some(config) => Ok(config),
+            None => serde_norway::from_str(&text).map_err(|e| format!("{}: {e}", path.display())),
+        },
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Config::default()),
         Err(e) => Err(format!("{}: {e}", path.display())),
     }
@@ -118,14 +188,20 @@ pub fn create_private_dir(dir: &Path) -> Result<(), String> {
 mod tests {
     use super::*;
 
+    fn target(url: &str, token_file: &str) -> Target {
+        Target {
+            url: url.into(),
+            token_file: token_file.into(),
+        }
+    }
+
     #[test]
     fn saves_privately_and_reads_back() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("a/b/config.yaml");
         let saved = Config {
-            current: Some("http://localhost:18080".into()),
-            docker: None,
-            targets: [("http://localhost:18080".to_owned(), "mtr_x".to_owned())].into(),
+            current: Some("docker".into()),
+            targets: [("docker".to_owned(), target("http://localhost:18080", "/t"))].into(),
         };
         write_file(&path, &serde_norway::to_string(&saved).unwrap(), 0o600).unwrap();
         let mode = std::fs::metadata(&path).unwrap().permissions().mode();
@@ -136,15 +212,21 @@ mod tests {
     }
 
     #[test]
-    fn a_token_belongs_to_its_own_address() {
+    fn a_target_is_found_only_by_its_own_address() {
         let mut c = Config::default();
         c.targets
-            .insert("http://localhost:1".into(), "mtr_a".into());
-        assert_eq!(c.token_for("http://localhost:1/rest/v1/"), Some("mtr_a"));
-        assert_eq!(c.token_for("https://other.example.com"), None);
-        assert!(c.switch_to("https://other.example.com").is_err());
-        c.switch_to("http://localhost:1/").unwrap();
-        assert_eq!(c.current.as_deref(), Some("http://localhost:1"));
+            .insert("a".into(), target("http://localhost:1/", "/a"));
+        c.targets
+            .insert("docker".into(), target("http://localhost:1", "/d"));
+        let found = |c: &Config, url| c.target_for(url).map(|(name, _)| name.to_owned());
+        assert_eq!(
+            found(&c, "http://localhost:1/rest/v1/").as_deref(),
+            Some("docker")
+        );
+        assert_eq!(found(&c, "https://other.example.com"), None);
+        assert!(c.switch_to("other").is_err());
+        c.switch_to("a").unwrap();
+        assert_eq!(found(&c, "http://localhost:1").as_deref(), Some("a"));
     }
 
     #[test]
