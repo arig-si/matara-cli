@@ -16,6 +16,15 @@ use std::{
 
 #[test]
 fn sends_the_answer_and_displays_the_delivery() {
+    answer_from_watch(false);
+}
+
+#[test]
+fn displays_the_existing_answer_and_resumes_after_a_conflict() {
+    answer_from_watch(true);
+}
+
+fn answer_from_watch(conflict: bool) {
     let answered = Arc::new(AtomicBool::new(false));
     let state = answered.clone();
     let url = server(move |method, uri, body| {
@@ -35,7 +44,7 @@ fn sends_the_answer_and_displays_the_delivery() {
             ("GET", "/rest/v1/revisions/rev/stations?limit=100") => {
                 ok(json!([{"id":"s","name":"planner"}]))
             }
-            ("GET", "/rest/v1/orders/order/questions?state=open&addressed_to=me&limit=100") => {
+            ("GET", "/rest/v1/orders/order/asks?state=open&addressed_to=me&limit=100") => {
                 ok(if done {
                     json!([])
                 } else {
@@ -44,13 +53,27 @@ fn sends_the_answer_and_displays_the_delivery() {
                 })
             }
             ("GET", "/rest/v1/approval-requests?work_order_id=order&limit=100") => ok(json!([])),
-            ("PUT", "/rest/v1/questions/q/answer") => {
+            ("PUT", "/rest/v1/asks/q/answer") => {
                 assert_eq!(
                     serde_json::from_slice::<Value>(body).unwrap(),
                     json!({"answer":"Use 42.\nThanks!"})
                 );
+                if conflict {
+                    json_response(
+                        StatusCode::CONFLICT,
+                        json!({"errors":{"detail":"Ask was already answered"}}),
+                    )
+                } else {
+                    state.store(true, Ordering::Relaxed);
+                    ok(json!({"id":"q","state":"answered"}))
+                }
+            }
+            ("GET", "/rest/v1/orders/order/asks?state=answered&limit=100") if conflict => {
                 state.store(true, Ordering::Relaxed);
-                ok(json!({"id":"q","state":"answered"}))
+                ok(json!([
+                    {"id":"other","ask_id":"q","answer":"This answer belongs to a different Ask."},
+                    {"id":"q","answer":"Use 17.\nAlready deployed."}
+                ]))
             }
             _ => panic!("unexpected {method} {uri}"),
         }
@@ -72,10 +95,22 @@ fn sends_the_answer_and_displays_the_delivery() {
     assert!(output.status.success(), "{stderr}");
     assert!(answered.load(Ordering::Relaxed));
     assert!(
-        stderr.contains("planner asks, and waits for the answer")
-            && stderr.contains("Answer to Question 1 sent."),
+        stderr.contains("planner asks, and waits for the answer"),
         "{stderr}"
     );
+    if conflict {
+        assert!(
+            stderr.contains("Ask 1 was already answered:\n    Use 17.\n    Already deployed.")
+                && stderr.contains("Your answer to Ask 1 was:\n    Use 42.\n    Thanks!"),
+            "{stderr}"
+        );
+        assert!(
+            !stderr.contains("This answer belongs to a different Ask."),
+            "{stderr}"
+        );
+    } else {
+        assert!(stderr.contains("Answer to Ask 1 sent."), "{stderr}");
+    }
     assert!(
         stderr.contains("Returned for review.")
             && stderr.contains("app.bundle")
@@ -93,7 +128,7 @@ fn shows_the_root_push_back_and_stops() {
                 "id":"order","root_item_id":"root","state":"pushed_back","title":"Example","revision_id":"rev"
             })),
             "/rest/v1/items/root" => ok(json!({"id":"root","push_back_count":2})),
-            "/rest/v1/orders/order/questions?state=open&addressed_to=me&limit=100"
+            "/rest/v1/orders/order/asks?state=open&addressed_to=me&limit=100"
             | "/rest/v1/revisions/rev/stations?limit=100"
             | "/rest/v1/approval-requests?work_order_id=order&limit=100" => ok(json!([])),
             "/rest/v1/orders/order/history?kind=pushed_back&limit=100" => json_response(
@@ -165,8 +200,8 @@ fn answers_the_displayed_approval_while_paused_or_held() {
             ("GET", "/rest/v1/orders/order/items?limit=100") => ok(json!([root])),
             (
                 "GET",
-                "/rest/v1/orders/order/questions?state=open&addressed_to=me&limit=100"
-                | "/rest/v1/orders/order/questions?state=open&limit=100"
+                "/rest/v1/orders/order/asks?state=open&addressed_to=me&limit=100"
+                | "/rest/v1/orders/order/asks?state=open&limit=100"
                 | "/rest/v1/revisions/rev/stations?limit=100"
                 | "/rest/v1/floors?limit=100"
                 | "/rest/v1/floors/floor/revisions?limit=100",
@@ -290,4 +325,31 @@ fn answers_the_displayed_approval_while_paused_or_held() {
     wait_for("Answered ApprovalRequest replacement with allow_once");
     wait_for("State     accepted");
     assert!(child.wait().unwrap().success());
+}
+
+#[test]
+fn answers_an_ask_by_id_and_reports_json_success() {
+    let url = server(|method, uri, body| {
+        assert_eq!((method, uri), ("PUT", "/rest/v1/asks/ask-1/answer"));
+        assert_eq!(
+            serde_json::from_slice::<Value>(body).unwrap(),
+            json!({"answer":"Use port 42."})
+        );
+        ok(json!({"id":"ask-1","state":"answered"}))
+    });
+    let output = matara(
+        &url,
+        &["answer", "ask-1", "--text", "Use port 42.", "-o", "json"],
+    )
+    .output()
+    .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(
+        serde_json::from_slice::<Value>(&output.stdout).unwrap(),
+        json!({"ask_id":"ask-1","answered":true})
+    );
+
+    let help = matara(&url, &["answer", "--help"]).output().unwrap();
+    assert!(help.status.success(), "{help:?}");
+    assert!(String::from_utf8_lossy(&help.stdout).contains("<ASK_ID>"));
 }

@@ -1,5 +1,5 @@
 //! `matara wo show` and `matara wo list`: a Work Order at a glance, in plain words. Everything shown is read
-//! from Matara's API, including open Questions, waiting ApprovalRequests and History. The watch view draws again
+//! from Matara's API, including open Asks, waiting ApprovalRequests and History. The watch view draws again
 //! at each poll.
 
 use std::{
@@ -20,7 +20,7 @@ use crate::{
     create::{self, Sourced},
     money,
     term::printable,
-    work_order::{ApprovalRequest, open_questions, order, root_events, waiting_approvals},
+    work_order::{ApprovalRequest, open_asks, order, root_events, waiting_approvals},
 };
 
 /// How often `--watch` reads the Work Order again.
@@ -40,8 +40,8 @@ const RECENT_KINDS: &[&str] = &[
     "paused",
     "resumed",
     "cancelled",
-    "question_asked",
-    "question_answered",
+    "ask_asked",
+    "ask_answered",
     "approval_request_raised",
     "approval_request_answered",
     "approval_request_closed",
@@ -92,15 +92,15 @@ pub struct Snapshot {
     /// The Work Order's items in tree order; the first is the Work Order's own.
     pub items: Vec<Value>,
     pub fixed: Fixed,
-    pub questions: Vec<Value>,
-    pub questions_for_caller: Vec<Value>,
+    pub asks: Vec<Value>,
+    pub asks_for_caller: Vec<Value>,
     pub approvals: Vec<ApprovalRequest>,
     /// The latest events that matter, newest first.
     pub events: Vec<Value>,
     pub pushed_back: Option<Value>,
 }
 
-/// Reads the Work Order, tree, Questions and recent History. Revision metadata is fetched once.
+/// Reads the Work Order, tree, Asks and recent History. Revision metadata is fetched once.
 pub fn fetch(client: &Client, id: &str, fixed: &mut Option<Fixed>) -> Result<Snapshot, Error> {
     let wo = order(client, id)?;
     let path = format!("/orders/{}", encode(id));
@@ -109,8 +109,8 @@ pub fn fetch(client: &Client, id: &str, fixed: &mut Option<Fixed>) -> Result<Sna
     let fixed = fixed
         .get_or_insert_with(|| revision_metadata(client, &wo))
         .clone();
-    let questions = open_questions(client, id, false)?;
-    let questions_for_caller = open_questions(client, id, true)?;
+    let asks = open_asks(client, id, false)?;
+    let asks_for_caller = open_asks(client, id, true)?;
     let approvals = waiting_approvals(client, id)?;
     let kinds = RECENT_KINDS.join(",");
     let response = client.get(&format!(
@@ -126,8 +126,8 @@ pub fn fetch(client: &Client, id: &str, fixed: &mut Option<Fixed>) -> Result<Sna
         wo,
         items,
         fixed,
-        questions,
-        questions_for_caller,
+        asks,
+        asks_for_caller,
         approvals,
         events,
         pushed_back,
@@ -496,8 +496,8 @@ fn sentence(
         "paused" => format!("{item} was paused: the budget ran out."),
         "resumed" => format!("{item} was resumed."),
         "cancelled" => format!("{actor} cancelled {item}."),
-        "question_asked" => format!("{actor} asked a question about {item}: {}", first("text")),
-        "question_answered" => format!("{actor} answered a question: {}", first("answer")),
+        "ask_asked" => format!("{actor} made an Ask about {item}: {}", first("text")),
+        "ask_answered" => format!("{actor} answered an Ask: {}", first("answer")),
         "approval_request_raised" => approval("requested approval for", ""),
         "approval_request_answered" => {
             let action = shown(d, "action");
@@ -580,7 +580,7 @@ pub fn analyze(s: &Snapshot, now: DateTime<Utc>) -> Report {
         .collect();
 
     let mut needs = Vec::new();
-    for q in &s.questions_for_caller {
+    for q in &s.asks_for_caller {
         let station = name_of(&text(q, "asking_station_id"));
         let waits = if q["wait"].as_bool().unwrap_or_default() {
             " and waits for the answer"
@@ -588,7 +588,7 @@ pub fn analyze(s: &Snapshot, now: DateTime<Utc>) -> Report {
             ""
         };
         needs.push(Need {
-            kind: "question".to_owned(),
+            kind: "ask".to_owned(),
             what: format!("{station} asks{waits}"),
             text: Some(shown(q, "text")),
             command: Some(format!("matara wo resume {id}")),
@@ -713,18 +713,15 @@ pub fn analyze(s: &Snapshot, now: DateTime<Utc>) -> Report {
             command: Some(format!("matara wo cancel {id}")),
         });
     }
-    let waiting_question = s
-        .questions
-        .iter()
-        .any(|q| q["wait"].as_bool().unwrap_or(false));
+    let waiting_ask = s.asks.iter().any(|q| q["wait"].as_bool().unwrap_or(false));
     let approval_waiting = wo["approval_waiting"] == true;
     let status = match state.as_str() {
         "accepted" => "accepted: done".to_owned(),
         "cancelled" => "cancelled".to_owned(),
         _ if only_item_held => "held".to_owned(),
-        _ if waiting_question && !approval_waiting => "waiting for an answer".to_owned(),
+        _ if waiting_ask && !approval_waiting => "waiting for an answer".to_owned(),
         "in_handoff" => "the Floor is reading the request".to_owned(),
-        "in_work" if !s.questions.is_empty() => "being worked on with an open Question".to_owned(),
+        "in_work" if !s.asks.is_empty() => "being worked on with an open Ask".to_owned(),
         "in_work" => "being worked on".to_owned(),
         "in_review" => "returned for your review".to_owned(),
         "pushed_back" => "pushed back, needs your reply".to_owned(),

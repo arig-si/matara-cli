@@ -110,12 +110,11 @@ fn main() -> ExitCode {
             WorkOrderCommand::Answer(a) => {
                 let answer = text_or_file(&a.text, a.file.as_deref(), "--file")?
                     .expect("clap requires --text or --file");
-                work_order::answer_question(&client, &a.question_id, &answer)
-                    .map_err(|e| e.to_string())?;
+                work_order::answer_ask(&client, &a.ask_id, &answer).map_err(|e| e.to_string())?;
                 print_action_result(
                     output,
-                    json!({"question_id": a.question_id, "answered": true}),
-                    format!("Answered Question {}.", term::printable(&a.question_id)),
+                    json!({"ask_id": a.ask_id, "answered": true}),
+                    format!("Answered Ask {}.", term::printable(&a.ask_id)),
                 );
                 Ok(())
             }

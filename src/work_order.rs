@@ -187,8 +187,8 @@ pub fn order_or_item_id(client: &Client, id: &str) -> Result<String, String> {
     }
 }
 
-pub fn answer_question(client: &Client, question_id: &str, answer: &str) -> Result<(), Error> {
-    let path = format!("/questions/{}/answer", encode(question_id));
+pub fn answer_ask(client: &Client, ask_id: &str, answer: &str) -> Result<(), Error> {
+    let path = format!("/asks/{}/answer", encode(ask_id));
     client.write(Method::PUT, &path, Some(&json!({ "answer": answer })))?;
     Ok(())
 }
@@ -236,14 +236,14 @@ pub fn item_action(
     Ok(response["data"].take())
 }
 
-/// Open Questions in Matara's order, optionally limited to the caller.
-pub fn open_questions(client: &Client, id: &str, for_me: bool) -> Result<Vec<Value>, Error> {
+/// Open Asks in Matara's order, optionally limited to the caller.
+pub fn open_asks(client: &Client, id: &str, for_me: bool) -> Result<Vec<Value>, Error> {
     let query = if for_me {
         "state=open&addressed_to=me"
     } else {
         "state=open"
     };
-    client.list(&format!("/orders/{}/questions?{query}", encode(id)))
+    client.list(&format!("/orders/{}/asks?{query}", encode(id)))
 }
 
 /// Events of this kind for the Work Order's own item, oldest first.
