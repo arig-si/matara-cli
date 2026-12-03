@@ -6,6 +6,15 @@ All notable changes to matara-cli are listed here. The format follows [Keep a Ch
 
 ### Changed
 
+- The CLI config holds named targets, each with a `url` and a `token_file`, and no longer holds tokens. `matara use` takes a target's name. A config in the old format is converted the first time it is read. (#12)
+- `matara docker up` keeps the owner API token in the stack folder as `secrets/owner-token`, so changing the stack's port no longer loses the login. (#12)
+
+### Fixed
+
+- `matara docker down --remove-data` also deletes the saved owner API token. (#12)
+
+### Changed
+
 - The Work Order CLI uses Asks, and `matara wo answer -o json` reports `ask_id`. (#11)
 
 ## [0.3.0] - 2026-12-01

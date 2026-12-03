@@ -29,7 +29,7 @@ const EXTERNAL_PROXY_KEY_FILE: &str = "external-proxy-key";
 
 #[derive(Debug, Subcommand)]
 pub enum DockerCommand {
-    /// Start a complete Matara on this machine's Docker, and save its address and a token for the other commands
+    /// Start a complete Matara on this machine's Docker, and save it as the `docker` target for the other commands
     Up(UpArgs),
     /// Stop it; the data is kept
     Down(DownArgs),
@@ -443,7 +443,11 @@ fn down(a: &DownArgs) -> Result<(), String> {
         if let Some(instance) = &instance {
             docker::remove_runner_volumes(instance)?;
         }
-        for file in [bootstrap::OWNER_PASSWORD, bootstrap::RUNTIME_TOKEN] {
+        for file in [
+            bootstrap::OWNER_PASSWORD,
+            bootstrap::OWNER_TOKEN,
+            bootstrap::RUNTIME_TOKEN,
+        ] {
             let path = dir.join(file);
             match fs::remove_file(&path) {
                 Ok(()) => {}

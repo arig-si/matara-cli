@@ -65,11 +65,11 @@ pub enum Output {
 
 #[derive(Debug, Subcommand)]
 pub enum Command {
-    /// Use a Matara whose address and token are saved, when no --url is given
+    /// Choose the saved target used when no --url is given
     Use {
-        /// Matara's address, as `matara docker up` or `matara` saved it
-        #[arg(value_name = "URL")]
-        url: String,
+        /// A target's name in the config file, e.g. docker
+        #[arg(value_name = "TARGET")]
+        name: String,
     },
     /// A complete Matara on this machine's Docker
     #[command(subcommand_required = true)]

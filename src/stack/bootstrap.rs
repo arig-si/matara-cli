@@ -6,26 +6,27 @@ use super::{Compose, say};
 use crate::{
     api::{self, Client, Error},
     archive::sha256_hex,
-    config::{self, Config, write_file},
+    config::{self, Config, DOCKER_TARGET, Target, write_file},
 };
 
 const OWNER_EMAIL: &str = "owner@example.com";
 pub const OWNER_PASSWORD: &str = "secrets/owner-password";
+pub const OWNER_TOKEN: &str = "secrets/owner-token";
 pub const RUNTIME_TOKEN: &str = "secrets/runtime-token";
 
 pub fn owner(compose: &Compose, dir: &Path, url: &str) -> Result<(), String> {
     let mut saved = config::load()?;
-    let key = config::target_key(url);
-    if let Some(token) = saved.token_for(url).map(str::to_owned)
-        && token_works(url, &token)?
-    {
-        return save_owner_token(&mut saved, &key, &token);
+    for token in owner_tokens(&saved, dir, url)? {
+        if token_works(url, &token)? {
+            return save_owner_token(&mut saved, dir, url, &token);
+        }
     }
 
     let answer = compose
         .run(&["exec", "-T", "matara", "bin/first-owner", OWNER_EMAIL])
         .map_err(|e| format!(
-            "{e}\nIf the owner already exists, sign in at {url}/users/log-in and save a valid owner API token for {url} in the CLI config."
+            "{e}\nIf the owner already exists, sign in at {url}/users/log-in and save a valid owner API token in {}.",
+            dir.join(OWNER_TOKEN).display()
         ))?;
     let field = |prefix| {
         answer
@@ -42,7 +43,21 @@ pub fn owner(compose: &Compose, dir: &Path, url: &str) -> Result<(), String> {
         "Sign in at {url}/users/log-in as {OWNER_EMAIL}. The password is in {}.",
         path.display()
     ));
-    save_owner_token(&mut saved, &key, token)
+    save_owner_token(&mut saved, dir, url, token)
+}
+
+/// The owner tokens this machine holds for the stack: the one in its folder, then one a target has for its address.
+pub fn owner_tokens(saved: &Config, dir: &Path, url: &str) -> Result<Vec<String>, String> {
+    let mut tokens: Vec<_> = config::read_token(&dir.join(OWNER_TOKEN))?
+        .into_iter()
+        .collect();
+    if let Some((name, target)) = saved.target_for(url)
+        && let Ok(token) = target.token(name)
+        && !tokens.contains(&token)
+    {
+        tokens.push(token);
+    }
+    Ok(tokens)
 }
 
 /// The runtime container is recreated when the bind-mounted credential changes.
@@ -78,22 +93,30 @@ cat "$dir/token""#,
     Ok(sha256_hex(token.as_bytes()))
 }
 
-/// Saves the token for this address and sets the default address if there is none.
-fn save_owner_token(saved: &mut Config, key: &str, token: &str) -> Result<(), String> {
-    saved.docker = Some(key.to_owned());
-    saved.targets.insert(key.to_owned(), token.to_owned());
+/// Keeps the token in the stack's folder, points the `docker` target at it, and makes that target current if none is.
+fn save_owner_token(saved: &mut Config, dir: &Path, url: &str, token: &str) -> Result<(), String> {
+    let file = dir.join(OWNER_TOKEN);
+    write_file(&file, &format!("{token}\n"), 0o600)?;
+    let token_file = std::path::absolute(&file).map_err(|e| format!("{}: {e}", file.display()))?;
+    saved.targets.insert(
+        DOCKER_TARGET.to_owned(),
+        Target {
+            url: config::target_key(url),
+            token_file,
+        },
+    );
     let first = saved.current.is_none();
     if first {
-        saved.current = Some(key.to_owned());
+        saved.current = Some(DOCKER_TARGET.to_owned());
     }
     let path = config::save(saved)?;
     match saved.current.as_deref() {
         Some(c) if first => say(format!(
-            "Saved a token for {c} in {}; `matara` uses it from now on.",
+            "Saved the target {c} in {}; `matara` uses it from now on.",
             path.display()
         )),
-        Some(c) if c != key => say(format!(
-            "`matara` still uses {c}. To use this Matara instead, run: matara use {key}"
+        Some(c) if c != DOCKER_TARGET => say(format!(
+            "`matara` still uses {c}. To use this Matara instead, run: matara use {DOCKER_TARGET}"
         )),
         _ => {}
     }

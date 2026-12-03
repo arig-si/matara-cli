@@ -11,7 +11,7 @@ use std::{
 use clap::Subcommand;
 use serde::{Deserialize, Serialize};
 
-use super::{Compose, Where, docker, settings};
+use super::{Compose, Where, bootstrap, docker, settings};
 use crate::{
     api::{self, Client},
     config,
@@ -213,12 +213,13 @@ fn new_port() -> Result<u16, String> {
         .map_err(|e| format!("cannot choose a loopback port for the Extension: {e}"))
 }
 
-fn registry_client(url: &str) -> Result<Client, String> {
+fn registry_client(dir: &Path, url: &str) -> Result<Client, String> {
     let saved = config::load()?;
-    let token = saved.token_for(url).ok_or_else(|| {
-        format!("no Owner API token saved for {url}. Run `matara docker up` or save an Owner API token for this address.")
-    })?;
-    Client::new(api::rest_base(url)?, token.to_owned())
+    let token = bootstrap::owner_tokens(&saved, dir, url)?
+        .into_iter()
+        .next()
+        .ok_or_else(|| format!("no Owner API token saved for {url}. Run `matara docker up`."))?;
+    Client::new(api::rest_base(url)?, token)
 }
 
 pub(super) fn run(command: &Command) -> Result<(), String> {
@@ -266,7 +267,7 @@ pub(super) fn run(command: &Command) -> Result<(), String> {
     {
         return Err("run `matara docker up` to start the local Matara first".to_owned());
     }
-    let client = registry_client(&format!("http://localhost:{port}"))?;
+    let client = registry_client(&dir, &format!("http://localhost:{port}"))?;
     write_compose(&dir)?;
     if enabled {
         enable(entry, state, &dir, &compose, &client, true, image)
@@ -293,7 +294,7 @@ pub(super) fn reconcile(
                 Some(client) => client,
                 None => {
                     write_compose(dir)?;
-                    client.insert(registry_client(url)?)
+                    client.insert(registry_client(dir, url)?)
                 }
             };
             if requested || state.as_ref().is_some_and(|state| state.enabled) {
@@ -440,7 +441,7 @@ pub(super) fn status(
             Some(_) if !matara_running => "enabled (stack stopped)",
             Some(state) => {
                 let rows = registrations.get_or_insert_with(|| {
-                    registry_client(url).and_then(|client| extension::registrations(&client))
+                    registry_client(dir, url).and_then(|client| extension::registrations(&client))
                 });
                 match rows {
                     Ok(rows)

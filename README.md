@@ -35,11 +35,11 @@ matara docker up
 matara docker status
 ```
 
-Open `http://localhost:18080` or `http://127.0.0.1:18080` in your browser. On the first start, Matara creates the owner `owner@example.com` and prints the path to the sign-in password, which defaults to `~/.matara/docker/secrets/owner-password`. The CLI saves the address and an owner API token for subsequent commands. If you already have a different target selected, run `matara use http://localhost:18080` to switch to the local stack.
+Open `http://localhost:18080` or `http://127.0.0.1:18080` in your browser. On the first start, Matara creates the owner `owner@example.com` and prints the path to the sign-in password, which defaults to `~/.matara/docker/secrets/owner-password`. The CLI keeps an owner API token in `~/.matara/docker/secrets/owner-token` and saves the stack as the `docker` target for subsequent commands. If you already have a different target selected, run `matara use docker` to switch to the local stack.
 
 The stack runs Matara, PostgreSQL, the `matara-docker` runtime and, by default, a model proxy. Matara and the built-in proxy are published only on `127.0.0.1`. The CLI uses `http://localhost:PORT`, while the runtime and runner containers reach Matara at `http://matara:4000` on the stack's Docker network.
 
-CLI tokens are saved by address. If you change the port of an existing stack, save a valid owner API token for the new address in the CLI config.
+If you change the port of an existing stack, `matara docker up` updates the address of the `docker` target and keeps its token.
 
 To sign the built-in proxy in to a model provider, run `matara docker login claude` or `matara docker login codex` and follow the printed instructions. Codex also supports `--device-code`. Use `matara docker status` to see the stack, runners and provider sign-ins.
 
@@ -102,7 +102,22 @@ matara --url https://matara.example.com --token-file "$HOME/.config/matara/remot
 
 Flags take precedence over the environment. Use HTTPS for remote targets. Plain HTTP works for loopback addresses and the saved Docker target. Prefer a token file or `MATARA_TOKEN` to passing the token as a command-line argument.
 
-By default, the CLI reads `~/.config/matara/config.yaml` (or `$XDG_CONFIG_HOME/matara/config.yaml`). Set `MATARA_CONFIG` to use a different file. The file stores a `targets` mapping of addresses to tokens, a `current` address, and the local `docker` address if configured. Keep its permissions at mode 0600. A saved token is used only for its own address. Run `matara use <url>` to select a saved target.
+By default, the CLI reads `~/.config/matara/config.yaml` (or `$XDG_CONFIG_HOME/matara/config.yaml`). Set `MATARA_CONFIG` to use a different file. The file holds named targets and the name of the current one:
+
+```yaml
+current: docker
+targets:
+  docker:
+    url: http://localhost:18080
+    token_file: /home/ada/.matara/docker/secrets/owner-token
+  production:
+    url: https://matara.example.com
+    token_file: production-token
+```
+
+`token_file` names a file holding only the token. A relative path starts at the config file's folder. Keep token files and the config at mode 0600. `matara docker up` manages the `docker` target; add others by hand. Run `matara use <target>` to select one. With `--url` or `MATARA_URL` and no token given, the CLI uses the token of a target with the same address, and never sends a target's token anywhere else.
+
+A config from version 0.3.0 or earlier, with tokens inside it, is converted the first time the CLI reads it: each token moves to its own file, and a target other than `docker` is named after its address.
 
 ## Create a Work Order
 
