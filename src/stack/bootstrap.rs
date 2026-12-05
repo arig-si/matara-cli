@@ -93,7 +93,6 @@ cat "$dir/token""#,
     Ok(sha256_hex(token.as_bytes()))
 }
 
-/// Keeps the token in the stack's folder and points the stack's target at it. The selected target stays as it is.
 fn save_owner_token(
     saved: &mut Config,
     dir: &Path,

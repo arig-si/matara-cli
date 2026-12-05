@@ -95,7 +95,6 @@ impl Where {
         &self.stack_name
     }
 
-    /// The project stored in the stack's settings, else the one of its name. A folder holds one stack.
     fn project(&self) -> Result<String, String> {
         let dir = self.path()?;
         let saved = Settings::load(&dir)?;
