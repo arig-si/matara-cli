@@ -210,7 +210,12 @@ fn up_saves_the_token_privately_and_twice_changes_nothing() {
     let local = home.join(".matara/docker");
     let owner_token = local.join("secrets/owner-token");
     let yaml: serde_norway::Value = serde_norway::from_str(&config).unwrap();
-    assert_eq!(yaml["current"].as_str(), Some("docker"));
+    assert!(yaml.get("current").is_none(), "{config}");
+    assert!(
+        text(&first).contains("matara use docker"),
+        "{}",
+        text(&first)
+    );
     let target = &yaml["targets"]["docker"];
     assert_eq!(
         target["url"].as_str(),
@@ -682,40 +687,243 @@ fn an_install_keeps_the_project_it_was_made_with() {
     let port = start_matara();
     let bin = fake_docker(tmp.path());
     let home = tmp.path().join("home");
-    assert!(
-        matara(&home, &bin, port, &["up", "--project", "foo"])
-            .status
-            .success()
-    );
+    assert!(matara(&home, &bin, port, &["up"]).status.success());
+    let local = home.join(".matara/docker");
+    let env = std::fs::read_to_string(local.join("docker.env")).unwrap();
+    let older: String = env
+        .lines()
+        .filter(|l| !l.starts_with("NAME=") && !l.starts_with("PROJECT="))
+        .map(|l| format!("{l}\n"))
+        .collect();
+    std::fs::write(local.join("docker.env"), format!("{older}PROJECT=foo\n")).unwrap();
+    std::fs::remove_file(tmp.path().join("calls")).unwrap();
 
-    // A plain down acts on foo, and never on the default project.
-    let down = docker_cmd(&home, &bin, &["down", "--remove-data", "--yes"])
-        .output()
-        .unwrap();
-    assert!(down.status.success(), "{}", text(&down));
-    // A plain up keeps foo; another project for the same install is refused.
-    let again = matara(&home, &bin, port, &["up"]);
-    assert!(again.status.success(), "{}", text(&again));
-    let other = matara(&home, &bin, port, &["up", "--project", "bar"]);
+    let dir = local.to_str().unwrap();
+    let other = matara(&home, &bin, port, &["up", "--name", "bar", "--dir", dir]);
     assert!(
-        !other.status.success() && text(&other).contains("cannot be used as project bar"),
+        !other.status.success() && text(&other).contains("Compose project foo"),
         "{}",
         text(&other)
     );
-    let status = docker_cmd(&home, &bin, &["status", "--project", "bar"])
+    let again = matara(&home, &bin, port, &["up"]);
+    assert!(again.status.success(), "{}", text(&again));
+    let other = matara(&home, &bin, port, &["up", "--name", "bar", "--dir", dir]);
+    assert!(
+        !other.status.success() && text(&other).contains("holds the stack docker"),
+        "{}",
+        text(&other)
+    );
+    let status = docker_cmd(&home, &bin, &["status", "--name", "bar", "--dir", dir])
         .output()
         .unwrap();
     assert!(!status.status.success());
+    let down = docker_cmd(&home, &bin, &["down"]).output().unwrap();
+    assert!(down.status.success(), "{}", text(&down));
 
     let calls = std::fs::read_to_string(tmp.path().join("calls")).unwrap();
     assert!(
-        calls.contains("--project-name foo")
-            && !calls.contains("--project-name matara-stack")
-            && !calls.contains("--project-name bar"),
+        calls.contains("--project-name foo ") && !calls.contains("--project-name matara-stack"),
         "{calls}"
     );
-    let env = std::fs::read_to_string(home.join(".matara/docker/docker.env")).unwrap();
-    assert!(env.contains("PROJECT=foo"), "{env}");
+    let env = std::fs::read_to_string(local.join("docker.env")).unwrap();
+    assert!(
+        env.contains("PROJECT=foo\n") && env.contains("NAME=docker\n"),
+        "{env}"
+    );
+}
+
+fn config_of(home: &Path) -> serde_norway::Value {
+    serde_norway::from_str(
+        &std::fs::read_to_string(home.join(".config/matara/config.yaml")).unwrap(),
+    )
+    .unwrap()
+}
+
+fn setting(dir: &Path, key: &str) -> String {
+    std::fs::read_to_string(dir.join("docker.env"))
+        .unwrap()
+        .lines()
+        .find_map(|l| l.strip_prefix(&format!("{key}=")).map(str::to_owned))
+        .unwrap_or_default()
+}
+
+#[test]
+fn named_stacks_live_side_by_side_and_leave_the_selected_target_alone() {
+    let tmp = tempfile::tempdir().unwrap();
+    let bin = fake_docker(tmp.path());
+    let home = tmp.path().join("home");
+    config_with(
+        &home,
+        "current: production\ntargets:\n  production:\n    url: https://matara.example.com\n    token_file: production-token\n",
+    );
+    let first = start_matara();
+    let o = matara(&home, &bin, first, &["up"]);
+    assert!(o.status.success(), "{}", text(&o));
+    let second = start_matara();
+    let o = matara(&home, &bin, second, &["up", "--name", "acceptance"]);
+    assert!(o.status.success(), "{}", text(&o));
+    assert!(text(&o).contains("matara use acceptance"), "{}", text(&o));
+
+    let docker = home.join(".matara/docker");
+    let acceptance = home.join(".matara/acceptance");
+    assert_eq!(setting(&docker, "PROJECT"), "matara-stack");
+    assert_eq!(setting(&acceptance, "PROJECT"), "matara-stack-acceptance");
+    assert_eq!(setting(&acceptance, "NAME"), "acceptance");
+    assert_ne!(
+        setting(&docker, "INSTANCE"),
+        setting(&acceptance, "INSTANCE")
+    );
+    let config = config_of(&home);
+    assert_eq!(config["current"].as_str(), Some("production"));
+    for (name, port, dir) in [
+        ("docker", first, &docker),
+        ("acceptance", second, &acceptance),
+    ] {
+        let target = &config["targets"][name];
+        assert_eq!(
+            target["url"].as_str(),
+            Some(format!("http://localhost:{port}").as_str())
+        );
+        assert_eq!(
+            target["token_file"].as_str(),
+            dir.join("secrets/owner-token").to_str()
+        );
+    }
+
+    let ports = (
+        setting(&acceptance, "MATARA_PORT"),
+        setting(&acceptance, "PROXY_PORT"),
+    );
+    let again = docker_cmd(&home, &bin, &["up"])
+        .env("MATARA_STACK_NAME", "acceptance")
+        .env_remove("MATARA_STACK_PORT")
+        .env_remove("MATARA_STACK_PROXY_PORT")
+        .output()
+        .unwrap();
+    assert!(again.status.success(), "{}", text(&again));
+    assert_eq!(
+        ports,
+        (
+            setting(&acceptance, "MATARA_PORT"),
+            setting(&acceptance, "PROXY_PORT")
+        )
+    );
+    let status = docker_cmd(&home, &bin, &["status", "--name", "acceptance"])
+        .output()
+        .unwrap();
+    assert!(
+        status.status.success() && text(&status).contains("Stack: acceptance"),
+        "{}",
+        text(&status)
+    );
+
+    let calls = std::fs::read_to_string(tmp.path().join("calls")).unwrap();
+    assert!(
+        calls.contains("--project-name matara-stack --project-directory")
+            && calls.contains("--project-name matara-stack-acceptance --project-directory"),
+        "{calls}"
+    );
+}
+
+#[test]
+fn up_refuses_a_bad_name_or_a_taken_port_before_changing_anything() {
+    let tmp = tempfile::tempdir().unwrap();
+    let bin = fake_docker(tmp.path());
+    let home = tmp.path().join("home");
+    for name in ["Acceptance", "a_b", "a.b", ""] {
+        let o = matara(&home, &bin, free_port(), &["up", "--name", name]);
+        assert!(
+            !o.status.success() && text(&o).contains("lowercase letters, digits and hyphens"),
+            "{name}: {}",
+            text(&o)
+        );
+    }
+    let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = taken.local_addr().unwrap().port();
+    let o = docker_cmd(
+        &home,
+        &bin,
+        &["up", "--name", "third", "--port", &port.to_string()],
+    )
+    .output()
+    .unwrap();
+    assert!(
+        !o.status.success() && text(&o).contains("--port"),
+        "{}",
+        text(&o)
+    );
+    let o = docker_cmd(
+        &home,
+        &bin,
+        &[
+            "up",
+            "--name",
+            "third",
+            "--port",
+            &free_port().to_string(),
+            "--proxy-port",
+            &port.to_string(),
+        ],
+    )
+    .output()
+    .unwrap();
+    assert!(
+        !o.status.success() && text(&o).contains("--proxy-port"),
+        "{}",
+        text(&o)
+    );
+    assert!(!home.join(".matara").exists());
+    assert!(!home.join(".config").exists());
+}
+
+#[test]
+fn down_removing_the_data_removes_the_folder_and_the_target_of_that_stack_only() {
+    let tmp = tempfile::tempdir().unwrap();
+    let bin = fake_docker(tmp.path());
+    let home = tmp.path().join("home");
+    let first = start_matara();
+    assert!(matara(&home, &bin, first, &["up"]).status.success());
+    let second = start_matara();
+    assert!(
+        matara(&home, &bin, second, &["up", "--name", "acceptance"])
+            .status
+            .success()
+    );
+    let mut config = std::fs::read_to_string(home.join(".config/matara/config.yaml")).unwrap();
+    config.insert_str(0, "current: acceptance\n");
+    config_with(&home, &config);
+
+    let down = docker_cmd(
+        &home,
+        &bin,
+        &["down", "--name", "acceptance", "--remove-data", "--yes"],
+    )
+    .output()
+    .unwrap();
+    assert!(down.status.success(), "{}", text(&down));
+    assert!(!home.join(".matara/acceptance").exists());
+    assert!(home.join(".matara/docker/secrets/owner-token").exists());
+    let config = config_of(&home);
+    assert!(config["targets"].get("acceptance").is_none(), "{config:?}");
+    assert!(config["targets"].get("docker").is_some(), "{config:?}");
+    assert!(config.get("current").is_none(), "{config:?}");
+
+    let docker = home.join(".matara/docker");
+    std::fs::write(docker.join("matara.env"), "X=1\n").unwrap();
+    let down = docker_cmd(&home, &bin, &["down", "--remove-data", "--yes"])
+        .output()
+        .unwrap();
+    assert!(
+        down.status.success() && text(&down).contains("matara.env"),
+        "{}",
+        text(&down)
+    );
+    let left: Vec<_> = std::fs::read_dir(&docker)
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+    assert_eq!(left, ["matara.env"]);
+    assert!(config_of(&home)["targets"].get("docker").is_none());
 }
 
 #[test]
@@ -996,4 +1204,104 @@ fn catalog_lifecycle_reconciles_registration_and_container_and_keeps_data() {
     run(&["extension", "disable", "github"], true);
     run(&["down", "--remove-data", "--yes"], true);
     assert!(!volume.exists());
+}
+
+fn start_counting_matara() -> (String, Arc<Mutex<Vec<String>>>) {
+    let seen: Arc<Mutex<Vec<String>>> = Arc::default();
+    let port = free_port();
+    let app = Router::new().fallback({
+        let seen = Arc::clone(&seen);
+        move |headers: axum::http::HeaderMap| async move {
+            let auth = headers
+                .get("authorization")
+                .and_then(|h| h.to_str().ok())
+                .unwrap_or("")
+                .to_owned();
+            seen.lock().unwrap().push(auth);
+            Json(json!({"data": [], "next_after": null}))
+        }
+    });
+    std::thread::spawn(move || {
+        tokio::runtime::Runtime::new()
+            .unwrap()
+            .block_on(async move {
+                let l = tokio::net::TcpListener::bind(("127.0.0.1", port))
+                    .await
+                    .unwrap();
+                axum::serve(l, app).await.unwrap();
+            });
+    });
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    (format!("http://127.0.0.1:{port}"), seen)
+}
+
+#[test]
+fn target_picks_a_saved_target_for_one_command() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join("home");
+    let (a, seen_a) = start_counting_matara();
+    let (b, seen_b) = start_counting_matara();
+    config_with(
+        &home,
+        &format!(
+            "current: a\ntargets:\n  a:\n    url: {a}\n    token_file: a-token\n  b:\n    url: {b}\n    token_file: b-token\n"
+        ),
+    );
+    std::fs::write(home.join(".config/matara/a-token"), "mtr_a\n").unwrap();
+    std::fs::write(home.join(".config/matara/b-token"), "mtr_b\n").unwrap();
+    let config = std::fs::read_to_string(home.join(".config/matara/config.yaml")).unwrap();
+    let run = |args: &[&str], target_env: Option<&str>| {
+        let mut c = Command::new(env!("CARGO_BIN_EXE_matara"));
+        c.args(["wo", "list", "-o", "json"])
+            .args(args)
+            .env("HOME", &home)
+            .env_remove("MATARA_URL")
+            .env_remove("MATARA_TOKEN")
+            .env_remove("MATARA_CONFIG")
+            .env_remove("XDG_CONFIG_HOME")
+            .env_remove("MATARA_TARGET")
+            .env_remove("MATARA_FLOOR");
+        if let Some(t) = target_env {
+            c.env("MATARA_TARGET", t);
+        }
+        c.output().unwrap()
+    };
+    let count = |seen: &Arc<Mutex<Vec<String>>>, token: &str| {
+        seen.lock()
+            .unwrap()
+            .iter()
+            .filter(|t| *t == &format!("Bearer {token}"))
+            .count()
+    };
+
+    let o = run(&["--target", "b"], None);
+    assert!(o.status.success(), "{}", text(&o));
+    assert!(count(&seen_b, "mtr_b") > 0 && seen_a.lock().unwrap().is_empty());
+    let o = run(&[], Some("b"));
+    assert!(o.status.success(), "{}", text(&o));
+    assert!(seen_a.lock().unwrap().is_empty());
+    let o = run(&["--target", "a"], Some("b"));
+    assert!(o.status.success(), "{}", text(&o));
+    assert!(count(&seen_a, "mtr_a") > 0);
+    let before = seen_a.lock().unwrap().len();
+    let o = run(&["--url", &b], Some("a"));
+    assert!(o.status.success(), "{}", text(&o));
+    assert_eq!(seen_a.lock().unwrap().len(), before);
+
+    let o = run(&["--target", "a", "--url", &b], None);
+    assert!(
+        !o.status.success() && text(&o).contains("not both"),
+        "{}",
+        text(&o)
+    );
+    let o = run(&["--target", "nope"], None);
+    assert!(
+        !o.status.success() && text(&o).contains("no target \"nope\""),
+        "{}",
+        text(&o)
+    );
+    assert_eq!(
+        std::fs::read_to_string(home.join(".config/matara/config.yaml")).unwrap(),
+        config
+    );
 }

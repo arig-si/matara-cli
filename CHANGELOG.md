@@ -4,6 +4,21 @@ All notable changes to matara-cli are listed here. The format follows [Keep a Ch
 
 ## [Unreleased]
 
+### Added
+
+- `matara docker --name NAME` (or `MATARA_STACK_NAME`) names a local stack, so several stacks can run on one machine. The name gives the stack's folder `~/.matara/NAME`, its Docker project and its target; without it the stack is `docker`, as before. `matara docker status` shows the name. (#13)
+- `--target NAME` (or `MATARA_TARGET`) uses a saved target for one command and leaves the selected target as it is. (#13)
+
+### Changed
+
+- `matara docker up` no longer selects the stack's target, even when none is selected: run `matara use docker` once, or pass `--target docker`. (#13)
+- `matara docker up` remembers the model proxy's port, like Matara's, and reuses both when no port flag is given. (#13)
+- `matara docker down --remove-data` also removes the stack's target and its folder, keeping files the CLI did not put there. (#13)
+
+### Removed
+
+- The hidden `--project` flag and `MATARA_STACK_PROJECT`: the stack's name gives its project. A stack keeps the project it was made with. (#13)
+
 ### Changed
 
 - The CLI config holds named targets, each with a `url` and a `token_file`, and no longer holds tokens. `matara use` takes a target's name. A config in the old format is converted the first time it is read. (#12)
