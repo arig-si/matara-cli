@@ -1305,3 +1305,184 @@ fn target_picks_a_saved_target_for_one_command() {
         config
     );
 }
+
+fn json_status(home: &Path, bin: &Path, args: &[&str]) -> (Output, Value) {
+    let o = docker_cmd(home, bin, args).output().unwrap();
+    let value = serde_json::from_slice(&o.stdout).unwrap_or(Value::Null);
+    (o, value)
+}
+
+fn ps_says(tmp: &Path, bin: &Path, rows: &[(&str, &str, &str)]) {
+    let lines: String = rows
+        .iter()
+        .map(|(service, state, health)| {
+            format!(
+                "{}\n",
+                json!({"Service": service, "State": state, "Health": health, "ExitCode": 0})
+            )
+        })
+        .collect();
+    std::fs::write(tmp.join("ps"), lines).unwrap();
+    let script = format!(
+        "#!/bin/sh\ncase \"$*\" in *\" ps \"*) /bin/cat '{}' ;; esac\nexit 0\n",
+        tmp.join("ps").display()
+    );
+    std::fs::write(bin.join("docker"), script).unwrap();
+}
+
+const ALL_UP: [(&str, &str, &str); 4] = [
+    ("matara", "running", ""),
+    ("matara-docker", "running", ""),
+    ("model-proxy", "running", ""),
+    ("postgres", "running", "healthy"),
+];
+
+#[test]
+fn status_as_json_says_where_the_stack_is_and_whether_it_is_up() {
+    let tmp = tempfile::tempdir().unwrap();
+    let port = start_matara();
+    let bin = fake_docker(tmp.path());
+    let home = tmp.path().join("home");
+    assert!(matara(&home, &bin, port, &["up"]).status.success());
+    start_proxy(proxy_port(port));
+    ps_says(tmp.path(), &bin, &ALL_UP);
+
+    let (o, v) = json_status(&home, &bin, &["status", "--output", "json"]);
+    assert!(o.status.success(), "{}", text(&o));
+    let data = &v["data"];
+    assert_eq!(data["stack"], "docker");
+    assert_eq!(data["address"], format!("http://localhost:{port}"));
+    assert_eq!(data["running"], true);
+    assert_eq!(
+        data["services"][0],
+        json!({"name": "matara", "state": "running", "health": null})
+    );
+    assert_eq!(data["services"][3]["health"], "healthy");
+    assert_eq!(
+        data["extensions"],
+        json!([{"name": "github", "status": "disabled"}])
+    );
+    assert_eq!(data["external_model_proxy"], Value::Null);
+    assert_eq!(
+        data["sign_ins"][0]["accounts"][0]["account"],
+        "a@example.com"
+    );
+    assert_eq!(data["sign_ins"][1]["accounts"][0]["usable"], false);
+    let out = text(&o);
+    let dir = home.join(".matara/docker");
+    for key in [
+        "POSTGRES_PASSWORD",
+        "SECRET_KEY_BASE",
+        "MATARA_SECRETS_KEY",
+        "PROXY_KEY",
+        "PROXY_MANAGEMENT_KEY",
+    ] {
+        assert!(!out.contains(&setting(&dir, key)), "{key} is printed");
+    }
+    assert!(
+        !out.contains("mtr_") && !out.contains("web-password"),
+        "{out}"
+    );
+
+    let before = docker_cmd(&home, &bin, &["status"]).output().unwrap();
+    assert!(
+        text(&before).starts_with("Stack: docker\n"),
+        "{}",
+        text(&before)
+    );
+    let asked = docker_cmd(&home, &bin, &["status", "-o", "text"])
+        .output()
+        .unwrap();
+    assert_eq!(text(&asked), text(&before));
+    let early = Command::new(env!("CARGO_BIN_EXE_matara"))
+        .args(["--output", "json", "docker", "status"])
+        .env("HOME", &home)
+        .env("PATH", &bin)
+        .output()
+        .unwrap();
+    assert_eq!(early.stdout, o.stdout, "{}", text(&early));
+
+    let running = |rows: &[(&str, &str, &str)]| {
+        ps_says(tmp.path(), &bin, rows);
+        let (o, v) = json_status(&home, &bin, &["status", "-o", "json"]);
+        assert!(o.status.success(), "{}", text(&o));
+        v["data"]["running"].as_bool().unwrap()
+    };
+    assert!(!running(&ALL_UP[..3]), "a service is missing");
+    for (state, health) in [("exited", ""), ("restarting", ""), ("running", "unhealthy")] {
+        let mut rows = ALL_UP;
+        rows[1] = ("matara-docker", state, health);
+        assert!(!running(&rows), "{state} {health}");
+    }
+    let mut rows = ALL_UP.to_vec();
+    rows.push(("runner-build", "exited", ""));
+    rows.push(("matara", "exited", ""));
+    assert!(running(&rows));
+
+    ps_says(tmp.path(), &bin, &[]);
+    let (o, v) = json_status(&home, &bin, &["status", "-o", "json"]);
+    assert!(o.status.success(), "{}", text(&o));
+    assert_eq!(v["data"]["running"], false);
+    assert_eq!(v["data"]["address"], format!("http://localhost:{port}"));
+    assert_eq!(v["data"]["services"], json!([]));
+    assert_eq!(v["data"]["sign_ins"], json!([]));
+}
+
+#[test]
+fn status_as_json_expects_the_services_the_stack_was_set_up_with() {
+    let tmp = tempfile::tempdir().unwrap();
+    let port = start_matara();
+    let bin = fake_docker(tmp.path());
+    let home = tmp.path().join("home");
+    let key = tmp.path().join("key");
+    std::fs::write(&key, "external-secret\n").unwrap();
+    let up = matara(
+        &home,
+        &bin,
+        port,
+        &[
+            "up",
+            "--extension",
+            "github",
+            "--model-proxy",
+            "http://proxy.example.com:8317",
+            key.to_str().unwrap(),
+        ],
+    );
+    assert!(up.status.success(), "{}", text(&up));
+    let mut rows = vec![
+        ("matara", "running", ""),
+        ("matara-docker", "running", ""),
+        ("postgres", "running", "healthy"),
+    ];
+    ps_says(tmp.path(), &bin, &rows);
+    let (o, v) = json_status(&home, &bin, &["status", "-o", "json"]);
+    assert!(o.status.success(), "{}", text(&o));
+    assert_eq!(v["data"]["running"], false, "the Extension is not running");
+    assert_eq!(
+        v["data"]["external_model_proxy"],
+        "http://proxy.example.com:8317/"
+    );
+    assert_eq!(v["data"]["sign_ins"], json!([]));
+    assert!(!text(&o).contains("external-secret"), "{}", text(&o));
+
+    rows.push(("extension-github", "running", ""));
+    ps_says(tmp.path(), &bin, &rows);
+    let (_, v) = json_status(&home, &bin, &["status", "-o", "json"]);
+    assert_eq!(v["data"]["running"], true);
+}
+
+#[test]
+fn status_as_json_of_a_missing_stack_fails_as_text_status_does() {
+    let tmp = tempfile::tempdir().unwrap();
+    let bin = fake_docker(tmp.path());
+    let home = tmp.path().join("home");
+    let (o, _) = json_status(&home, &bin, &["status", "--name", "nothing", "-o", "json"]);
+    let plain = docker_cmd(&home, &bin, &["status", "--name", "nothing"])
+        .output()
+        .unwrap();
+    assert!(!o.status.success() && o.stdout.is_empty(), "{}", text(&o));
+    assert!(text(&o).contains("no Matara was set up"), "{}", text(&o));
+    assert_eq!(text(&o), text(&plain));
+    assert!(!home.join(".matara").exists());
+}
