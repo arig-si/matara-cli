@@ -51,7 +51,6 @@ fn main() -> ExitCode {
     let leaf = std::iter::successors(Some(&matches), |m| m.subcommand().map(|(_, m)| m))
         .last()
         .expect("the root command has matches");
-    // `show`, `list` and `docker status` are for reading: text unless -o says otherwise.
     let output = match &cli.command {
         Command::WorkOrder {
             command: WorkOrderCommand::Show(_) | WorkOrderCommand::List(_),

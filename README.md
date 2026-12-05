@@ -62,42 +62,6 @@ The published `matarunner` image is the default Station image. You can supply a 
 
 Run `matara docker down` to stop the stack and retain its data. Use `--remove-data` to delete the database, Matara data, runner and Extension volumes, proxy sign-ins, the stack's target and the stack's folder after confirmation. Files the CLI did not put in the folder, such as `matara.env`, are kept, and so is the folder that holds them. Add `--yes` for noninteractive confirmation.
 
-### Status as JSON
-
-`matara docker status` prints text. With `--output json` it prints one JSON object, for a program that needs to know whether a stack is up and where it is:
-
-```sh
-matara docker status --name acceptance --output json
-```
-
-The command prints it on one line; here it is spread out:
-
-```json
-{"data": {
-  "stack": "acceptance",
-  "address": "http://localhost:28080",
-  "running": true,
-  "services": [
-    {"name": "matara", "state": "running", "health": null},
-    {"name": "matara-docker", "state": "running", "health": null},
-    {"name": "model-proxy", "state": "running", "health": null},
-    {"name": "postgres", "state": "running", "health": "healthy"}
-  ],
-  "extensions": [{"name": "github", "status": "disabled"}],
-  "external_model_proxy": null,
-  "sign_ins": [
-    {"provider": "claude", "accounts": [{"account": "ada@example.com", "usable": true, "status": "active"}], "error": null},
-    {"provider": "codex", "accounts": [], "error": null}
-  ]
-}}
-```
-
-`running` is `true` when every service the stack should run has a running container, and none of those containers reports `unhealthy`. The stack should run `postgres`, `matara`, `matara-docker`, the built-in `model-proxy` unless the stack uses an external one, and each enabled Extension. A health check that is still `starting` does not make it `false`. Runner containers and provider sign-ins do not count. `running` comes from what Docker reports: the command does not send a request to Matara to see that it answers.
-
-`services` lists the containers Docker has for the stack, with `health` `null` where there is no health check. `extensions` holds the status text shows for each catalog Extension. `external_model_proxy` is the address of the external model proxy, or `null`. `sign_ins` is empty for a stopped stack and for one with an external model proxy, and `error` says why a provider's accounts could not be read.
-
-A stopped stack gives `running: false` and exit code 0. A stack that was never set up gives an error on stderr and a nonzero exit code. The output holds no token, password or key.
-
 ### Local Extensions
 
 Use `matara docker up --extension NAME` to enable a catalog Extension when starting Matara. Repeat `--extension` for multiple names. With the stack already running, use `matara docker extension enable NAME`. An unknown name lists the available catalog entries.

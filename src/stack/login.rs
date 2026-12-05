@@ -411,7 +411,6 @@ fn each_provider(dir: &Path, settings: &Settings) -> Vec<(Provider, Result<Vec<A
         .into()
 }
 
-/// One line per provider for `matara docker status`; a proxy that cannot be asked is said, not hidden.
 pub fn print_signins(dir: &Path, settings: &Settings) {
     for (p, accounts) in each_provider(dir, settings) {
         let line = match accounts {
