@@ -279,16 +279,16 @@ fn report(result: Result<(), String>) -> ExitCode {
 /// The address and token, from flags, then the environment. Then the targets in the config file.
 fn connect(c: &Connection, from_env: impl Fn(&str) -> bool) -> Result<api::Client, String> {
     let saved = config::load()?;
-    let (url, named) = match (&c.url, &c.target) {
+    let (url, target_name) = match (&c.url, &c.target) {
         (Some(_), Some(_)) if from_env("url") == from_env("target") => {
             return Err("give the Matara once: --url or --target, not both".to_owned());
         }
         (Some(url), Some(_)) if !from_env("url") => (Some(url), None),
-        (_, Some(name)) => (None, Some(name)),
+        (_, Some(target_name)) => (None, Some(target_name)),
         (url, None) => (url.as_ref(), None),
     };
-    let target = match (url, named) {
-        (_, Some(name)) => Some(saved.target(name)?),
+    let target = match (url, target_name) {
+        (_, Some(target_name)) => Some(saved.target(target_name)?),
         (Some(url), None) => saved.target_for(url),
         (None, None) => saved.current_target()?,
     };

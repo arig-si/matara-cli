@@ -14,11 +14,11 @@ pub const OWNER_PASSWORD: &str = "secrets/owner-password";
 pub const OWNER_TOKEN: &str = "secrets/owner-token";
 pub const RUNTIME_TOKEN: &str = "secrets/runtime-token";
 
-pub fn owner(compose: &Compose, dir: &Path, url: &str, name: &str) -> Result<(), String> {
+pub fn owner(compose: &Compose, dir: &Path, url: &str, target_name: &str) -> Result<(), String> {
     let mut saved = config::load()?;
     for token in owner_tokens(&saved, dir, url)? {
         if token_works(url, &token)? {
-            return save_owner_token(&mut saved, dir, url, &token, name);
+            return save_owner_token(&mut saved, dir, url, &token, target_name);
         }
     }
 
@@ -43,7 +43,7 @@ pub fn owner(compose: &Compose, dir: &Path, url: &str, name: &str) -> Result<(),
         "Sign in at {url}/users/log-in as {OWNER_EMAIL}. The password is in {}.",
         path.display()
     ));
-    save_owner_token(&mut saved, dir, url, token, name)
+    save_owner_token(&mut saved, dir, url, token, target_name)
 }
 
 /// The owner tokens this machine holds for the stack: the one in its folder, then one a target has for its address.
@@ -99,7 +99,7 @@ fn save_owner_token(
     dir: &Path,
     url: &str,
     token: &str,
-    name: &str,
+    target_name: &str,
 ) -> Result<(), String> {
     let file = dir.join(OWNER_TOKEN);
     write_file(&file, &format!("{token}\n"), 0o600)?;
@@ -108,18 +108,21 @@ fn save_owner_token(
         url: config::target_key(url),
         token_file,
     };
-    if saved.targets.get(name) != Some(&target) {
-        saved.targets.insert(name.to_owned(), target);
+    if saved.targets.get(target_name) != Some(&target) {
+        saved.targets.insert(target_name.to_owned(), target);
         let path = config::save(saved)?;
-        say(format!("Saved the target {name} in {}.", path.display()));
+        say(format!(
+            "Saved the target {target_name} in {}.",
+            path.display()
+        ));
     }
     match saved.current.as_deref() {
-        Some(c) if c == name => {}
+        Some(c) if c == target_name => {}
         Some(c) => say(format!(
-            "`matara` still uses {c}. To use this Matara instead, run `matara use {name}`, or pass --target {name} to one command."
+            "`matara` still uses {c}. To use this Matara instead, run `matara use {target_name}`, or pass --target {target_name} to one command."
         )),
         None => say(format!(
-            "To use it, run `matara use {name}`, or pass --target {name} to one command."
+            "To use it, run `matara use {target_name}`, or pass --target {target_name} to one command."
         )),
     }
     Ok(())
