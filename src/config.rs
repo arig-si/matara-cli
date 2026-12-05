@@ -56,6 +56,13 @@ impl Config {
         }
     }
 
+    pub fn target(&self, name: &str) -> Result<(&str, &Target), String> {
+        self.targets
+            .get_key_value(name)
+            .map(|(name, target)| (name.as_str(), target))
+            .ok_or_else(|| format!("there is no target {name:?}; {}", self.names()))
+    }
+
     /// The target for this address. When several have it, the current one wins, then `docker`.
     pub fn target_for(&self, url: &str) -> Option<(&str, &Target)> {
         let key = target_key(url);

@@ -6,7 +6,7 @@ use super::{Compose, say};
 use crate::{
     api::{self, Client, Error},
     archive::sha256_hex,
-    config::{self, Config, DOCKER_TARGET, Target, write_file},
+    config::{self, Config, Target, write_file},
 };
 
 const OWNER_EMAIL: &str = "owner@example.com";
@@ -14,11 +14,11 @@ pub const OWNER_PASSWORD: &str = "secrets/owner-password";
 pub const OWNER_TOKEN: &str = "secrets/owner-token";
 pub const RUNTIME_TOKEN: &str = "secrets/runtime-token";
 
-pub fn owner(compose: &Compose, dir: &Path, url: &str) -> Result<(), String> {
+pub fn owner(compose: &Compose, dir: &Path, url: &str, name: &str) -> Result<(), String> {
     let mut saved = config::load()?;
     for token in owner_tokens(&saved, dir, url)? {
         if token_works(url, &token)? {
-            return save_owner_token(&mut saved, dir, url, &token);
+            return save_owner_token(&mut saved, dir, url, &token, name);
         }
     }
 
@@ -43,7 +43,7 @@ pub fn owner(compose: &Compose, dir: &Path, url: &str) -> Result<(), String> {
         "Sign in at {url}/users/log-in as {OWNER_EMAIL}. The password is in {}.",
         path.display()
     ));
-    save_owner_token(&mut saved, dir, url, token)
+    save_owner_token(&mut saved, dir, url, token, name)
 }
 
 /// The owner tokens this machine holds for the stack: the one in its folder, then one a target has for its address.
@@ -93,32 +93,34 @@ cat "$dir/token""#,
     Ok(sha256_hex(token.as_bytes()))
 }
 
-/// Keeps the token in the stack's folder, points the `docker` target at it, and makes that target current if none is.
-fn save_owner_token(saved: &mut Config, dir: &Path, url: &str, token: &str) -> Result<(), String> {
+/// Keeps the token in the stack's folder and points the stack's target at it. The selected target stays as it is.
+fn save_owner_token(
+    saved: &mut Config,
+    dir: &Path,
+    url: &str,
+    token: &str,
+    name: &str,
+) -> Result<(), String> {
     let file = dir.join(OWNER_TOKEN);
     write_file(&file, &format!("{token}\n"), 0o600)?;
     let token_file = std::path::absolute(&file).map_err(|e| format!("{}: {e}", file.display()))?;
-    saved.targets.insert(
-        DOCKER_TARGET.to_owned(),
-        Target {
-            url: config::target_key(url),
-            token_file,
-        },
-    );
-    let first = saved.current.is_none();
-    if first {
-        saved.current = Some(DOCKER_TARGET.to_owned());
+    let target = Target {
+        url: config::target_key(url),
+        token_file,
+    };
+    if saved.targets.get(name) != Some(&target) {
+        saved.targets.insert(name.to_owned(), target);
+        let path = config::save(saved)?;
+        say(format!("Saved the target {name} in {}.", path.display()));
     }
-    let path = config::save(saved)?;
     match saved.current.as_deref() {
-        Some(c) if first => say(format!(
-            "Saved the target {c} in {}; `matara` uses it from now on.",
-            path.display()
+        Some(c) if c == name => {}
+        Some(c) => say(format!(
+            "`matara` still uses {c}. To use this Matara instead, run `matara use {name}`, or pass --target {name} to one command."
         )),
-        Some(c) if c != DOCKER_TARGET => say(format!(
-            "`matara` still uses {c}. To use this Matara instead, run: matara use {DOCKER_TARGET}"
+        None => say(format!(
+            "To use it, run `matara use {name}`, or pass --target {name} to one command."
         )),
-        _ => {}
     }
     Ok(())
 }

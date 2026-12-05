@@ -26,10 +26,11 @@ const CLIPROXY_YAML: &str = include_str!("templates/cliproxy.yaml");
 const MATARA_ENV_FILE: &str = "matara.env";
 const EXTERNAL_PROXY_URL: &str = "EXTERNAL_MODEL_PROXY_URL";
 const EXTERNAL_PROXY_KEY_FILE: &str = "external-proxy-key";
+const EXTERNAL_PROXY_KEY_FILE_PATH: &str = "secrets/external-proxy-key";
 
 #[derive(Debug, Subcommand)]
 pub enum DockerCommand {
-    /// Start a complete Matara on this machine's Docker, and save it as the `docker` target for the other commands
+    /// Start a complete Matara on this machine's Docker, and save a target of the stack's name for the other commands
     Up(UpArgs),
     /// Stop it; the data is kept
     Down(DownArgs),
@@ -42,15 +43,43 @@ pub enum DockerCommand {
     Login(login::LoginArgs),
 }
 
+pub const DEFAULT_NAME: &str = "docker";
+
 #[derive(Debug, Args)]
 pub struct Where {
-    /// Where the compose file, its settings and its secrets live
+    /// The stack: its folder is ~/.matara/NAME, and its target has the same name
+    #[arg(
+        id = "stack_name",
+        long = "name",
+        value_name = "NAME",
+        env = "MATARA_STACK_NAME",
+        default_value = DEFAULT_NAME,
+        value_parser = stack_name
+    )]
+    name: String,
+    /// Where the compose file, its settings and its secrets live (default: ~/.matara/NAME)
     #[arg(long, value_name = "PATH", env = "MATARA_STACK_DIR")]
     dir: Option<PathBuf>,
-    /// The compose project of a new install, which is also its Docker network's name. An install keeps the project
-    /// it was made with; asking for another one is refused.
-    #[arg(long, hide = true, value_name = "NAME", env = "MATARA_STACK_PROJECT")]
-    project: Option<String>,
+}
+
+fn stack_name(name: &str) -> Result<String, String> {
+    if !name.is_empty()
+        && name
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+    {
+        Ok(name.to_owned())
+    } else {
+        Err("a stack name is lowercase letters, digits and hyphens".to_owned())
+    }
+}
+
+fn project_of(name: &str) -> String {
+    if name == DEFAULT_NAME {
+        docker::DEFAULT_PROJECT.to_owned()
+    } else {
+        format!("{}-{name}", docker::DEFAULT_PROJECT)
+    }
 }
 
 impl Where {
@@ -58,25 +87,36 @@ impl Where {
         Ok(Compose::new(&self.path()?, &self.project()?))
     }
 
-    /// The project stored in the install's settings, else the one asked for, else the default.
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// The project stored in the stack's settings, else the one of its name. A folder holds one stack.
     fn project(&self) -> Result<String, String> {
         let dir = self.path()?;
-        let stored = Settings::load(&dir)?.get("PROJECT").map(str::to_owned);
-        match (stored, &self.project) {
-            (Some(s), Some(p)) if &s != p => Err(format!(
-                "{} is the install of project {s}, which cannot be used as project {p}: use another --dir for a second install",
-                dir.display()
+        let saved = Settings::load(&dir)?;
+        let project = project_of(&self.name);
+        match (saved.get("NAME"), saved.get("PROJECT")) {
+            (Some(n), _) if n != self.name => Err(format!(
+                "{} holds the stack {n}, not {}: pass --name {n}, or another --dir for the stack {}",
+                dir.display(),
+                self.name,
+                self.name
             )),
-            (Some(s), _) => Ok(s),
-            (None, Some(p)) => Ok(p.clone()),
-            (None, None) => Ok(docker::DEFAULT_PROJECT.to_owned()),
+            (None, Some(p)) if self.name != DEFAULT_NAME && p != project => Err(format!(
+                "{} holds the stack of Compose project {p}, not the stack {}: use another --dir for it",
+                dir.display(),
+                self.name
+            )),
+            (_, Some(p)) => Ok(p.to_owned()),
+            (_, None) => Ok(project),
         }
     }
 
     fn path(&self) -> Result<PathBuf, String> {
         match &self.dir {
             Some(d) => Ok(d.clone()),
-            None => Ok(config::home()?.join(".matara").join("docker")),
+            None => Ok(config::home()?.join(".matara").join(&self.name)),
         }
     }
 }
@@ -118,14 +158,10 @@ pub struct UpArgs {
     /// The published Matara port (default: the saved port, or 18080)
     #[arg(long, value_name = "PORT", env = "MATARA_STACK_PORT")]
     port: Option<u16>,
-    /// The port of the model proxy's management API, used by `matara docker login` (127.0.0.1 only)
-    #[arg(
-        long,
-        value_name = "PORT",
-        env = "MATARA_STACK_PROXY_PORT",
-        default_value_t = 18317
-    )]
-    proxy_port: u16,
+    /// The port of the model proxy's management API, used by `matara docker login` (127.0.0.1 only; default: the
+    /// saved port, or 18317)
+    #[arg(long, value_name = "PORT", env = "MATARA_STACK_PROXY_PORT")]
+    proxy_port: Option<u16>,
     /// Use an existing model proxy reachable from runners, with a key read from a file (default: built-in proxy)
     #[arg(long, num_args = 2, value_names = ["URL", "KEY_FILE"], action = clap::ArgAction::Set)]
     model_proxy: Option<Vec<String>>,
@@ -173,22 +209,19 @@ fn up(a: &UpArgs) -> Result<(), String> {
     let dir = a.at.path()?;
     docker::preflight()?;
     check_dir(&dir)?;
+    let compose = a.at.compose()?;
+    let external = a.model_proxy.as_deref().map(external_proxy).transpose()?;
+    let use_external = external.is_some();
+    let before = Settings::load(&dir)?;
+    let (port, proxy_port) = ports(a, &before);
+    check_ports(&dir, &before, &compose, port, proxy_port, use_external)?;
     let _lock = lock_stack(&dir)?;
     check_dir(&dir)?;
     let compose = a.at.compose()?;
     let mut settings = Settings::load(&dir)?;
-    let port = a
-        .port
-        .or_else(|| {
-            settings
-                .get("MATARA_PORT")
-                .and_then(|port| port.parse().ok())
-        })
-        .unwrap_or(18080);
+    let (port, proxy_port) = ports(a, &settings);
+    check_ports(&dir, &settings, &compose, port, proxy_port, use_external)?;
     let url = format!("http://localhost:{port}");
-    let external = a.model_proxy.as_deref().map(external_proxy).transpose()?;
-    let use_external = external.is_some();
-    check_ports(&dir, &settings, &compose, port, a.proxy_port, use_external)?;
     if let Some((address, key)) = external {
         if settings.get(EXTERNAL_PROXY_URL).is_none() && dir.join("compose.yaml").is_file() {
             compose.run(&["rm", "--stop", "--force", "model-proxy"])?;
@@ -204,7 +237,7 @@ fn up(a: &UpArgs) -> Result<(), String> {
     } else {
         settings.remove(EXTERNAL_PROXY_URL);
     }
-    write_files(&dir, a, port, &mut settings)?;
+    write_files(&dir, a, port, proxy_port, &mut settings)?;
 
     let mut services = vec!["up", "--detach", "--quiet-pull", "postgres", "matara"];
     if use_external {
@@ -215,7 +248,7 @@ fn up(a: &UpArgs) -> Result<(), String> {
     }
     compose.run(&services)?;
     wait_until_ready(&url, &compose)?;
-    bootstrap::owner(&compose, &dir, &url)?;
+    bootstrap::owner(&compose, &dir, &url, a.at.name())?;
 
     settings.set(
         "RUNTIME_TOKEN_DIGEST",
@@ -234,6 +267,18 @@ fn up(a: &UpArgs) -> Result<(), String> {
     println!("Matara runs at {url}");
     say("Next: `matara floor load` to load a Floor, then `matara wo create`.");
     Ok(())
+}
+
+fn ports(a: &UpArgs, saved: &Settings) -> (u16, u16) {
+    let port = |asked: Option<u16>, key: &str, default: u16| {
+        asked
+            .or_else(|| saved.get(key).and_then(|port| port.parse().ok()))
+            .unwrap_or(default)
+    };
+    (
+        port(a.port, "MATARA_PORT", 18080),
+        port(a.proxy_port, "PROXY_PORT", 18317),
+    )
 }
 
 fn external_proxy(args: &[String]) -> Result<(String, String), String> {
@@ -335,14 +380,21 @@ fn check_ports(
     Ok(())
 }
 
-fn write_files(dir: &Path, a: &UpArgs, port: u16, s: &mut Settings) -> Result<(), String> {
+fn write_files(
+    dir: &Path,
+    a: &UpArgs,
+    port: u16,
+    proxy_port: u16,
+    s: &mut Settings,
+) -> Result<(), String> {
     config::create_private_dir(dir)?;
     config::create_private_dir(&dir.join("config"))?;
     config::create_private_dir(&dir.join("secrets"))?;
     s.set("PHX_HOST", "localhost");
     s.set("MATARA_PORT", port.to_string());
-    s.set("PROXY_PORT", a.proxy_port.to_string());
+    s.set("PROXY_PORT", proxy_port.to_string());
     s.set("PROJECT", a.at.project()?);
+    s.set("NAME", a.at.name());
     for (key, image) in [
         ("IMAGE_MATARA", &a.images.matara_image),
         ("IMAGE_RUNNER", &a.images.runner_image),
@@ -443,24 +495,88 @@ fn down(a: &DownArgs) -> Result<(), String> {
         if let Some(instance) = &instance {
             docker::remove_runner_volumes(instance)?;
         }
-        for file in [
-            bootstrap::OWNER_PASSWORD,
-            bootstrap::OWNER_TOKEN,
-            bootstrap::RUNTIME_TOKEN,
-        ] {
-            let path = dir.join(file);
-            match fs::remove_file(&path) {
-                Ok(()) => {}
-                Err(e) if e.kind() == ErrorKind::NotFound => {}
-                Err(e) => return Err(format!("{}: {e}", path.display())),
-            }
+        forget_target(&dir, a.at.name())?;
+        if let Some(kept) = remove_folder(&dir)? {
+            say(format!(
+                "Stopped, and the data is deleted. {} is kept for what the CLI did not put there: {kept}",
+                dir.display()
+            ));
+            return Ok(());
         }
     }
     say(if a.remove_data {
-        "Stopped, and the data is deleted."
+        "Stopped, and the data and the stack's folder are deleted."
     } else {
         "Stopped. The data is kept; `matara docker up` starts it again."
     });
+    Ok(())
+}
+
+const STACK_FILES: &[&str] = &[
+    bootstrap::OWNER_PASSWORD,
+    bootstrap::OWNER_TOKEN,
+    bootstrap::RUNTIME_TOKEN,
+    "secrets/proxy-key",
+    EXTERNAL_PROXY_KEY_FILE_PATH,
+    "secrets",
+    "config/cliproxy.yaml",
+    "config",
+    extensions::COMPOSE_FILE,
+    "compose.yaml",
+    settings::FILE,
+    LOCK_FILE,
+];
+
+fn remove_folder(dir: &Path) -> Result<Option<String>, String> {
+    for name in STACK_FILES {
+        let path = dir.join(name);
+        let removed = if path.is_dir() {
+            fs::remove_dir(&path)
+        } else {
+            fs::remove_file(&path)
+        };
+        match removed {
+            Ok(()) => {}
+            Err(e) if e.kind() == ErrorKind::NotFound => {}
+            Err(e) if e.kind() == ErrorKind::DirectoryNotEmpty => {}
+            Err(e) => return Err(format!("{}: {e}", path.display())),
+        }
+    }
+    let fail = |e: std::io::Error| format!("{}: {e}", dir.display());
+    let mut left = Vec::new();
+    for entry in dir.read_dir().map_err(fail)? {
+        left.push(
+            entry
+                .map_err(fail)?
+                .file_name()
+                .to_string_lossy()
+                .into_owned(),
+        );
+    }
+    if left.is_empty() {
+        fs::remove_dir(dir).map_err(fail)?;
+        return Ok(None);
+    }
+    left.sort();
+    Ok(Some(left.join(", ")))
+}
+
+fn forget_target(dir: &Path, name: &str) -> Result<(), String> {
+    let mut saved = config::load()?;
+    let token_file = std::path::absolute(dir.join(bootstrap::OWNER_TOKEN))
+        .map_err(|e| format!("{}: {e}", dir.display()))?;
+    if saved
+        .targets
+        .get(name)
+        .is_none_or(|t| t.token_file != token_file)
+    {
+        return Ok(());
+    }
+    saved.targets.remove(name);
+    if saved.current.as_deref() == Some(name) {
+        saved.current = None;
+    }
+    config::save(&saved)?;
     Ok(())
 }
 
@@ -492,6 +608,7 @@ fn status(at: &Where) -> Result<(), String> {
     };
     let services = compose.services()?;
     let url = format!("http://localhost:{port}");
+    println!("Stack: {}", at.name());
     if services.is_empty() {
         println!("Stopped. `matara docker up` starts it again.");
         return extensions::status(dir, &url, &services);

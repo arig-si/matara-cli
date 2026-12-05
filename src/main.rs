@@ -78,7 +78,7 @@ fn main() -> ExitCode {
         _ => None,
     };
 
-    let result = connect(&cli.connection, from_env("token")).and_then(|client| {
+    let result = connect(&cli.connection, from_env).and_then(|client| {
         let command = match &cli.command {
             Command::Floor { command } => {
                 return match (command, &folder) {
@@ -225,7 +225,7 @@ fn is_secret_set() -> bool {
     ["floor", "secret", "set"].into_iter().all(|word| {
         while let Some(arg) = args.next() {
             match arg.to_str() {
-                Some("--url" | "--token" | "--token-file" | "--output" | "-o") => {
+                Some("--url" | "--target" | "--token" | "--token-file" | "--output" | "-o") => {
                     args.next();
                 }
                 Some("--") => return false,
@@ -277,15 +277,23 @@ fn report(result: Result<(), String>) -> ExitCode {
 }
 
 /// The address and token, from flags, then the environment. Then the targets in the config file.
-fn connect(c: &Connection, token_from_env: bool) -> Result<api::Client, String> {
+fn connect(c: &Connection, from_env: impl Fn(&str) -> bool) -> Result<api::Client, String> {
     let saved = config::load()?;
-    let target = match &c.url {
-        Some(url) => saved.target_for(url),
-        None => saved.current_target()?,
+    let (url, named) = match (&c.url, &c.target) {
+        (Some(_), Some(_)) if from_env("url") == from_env("target") => {
+            return Err("give the Matara once: --url or --target, not both".to_owned());
+        }
+        (Some(url), Some(_)) if !from_env("url") => (Some(url), None),
+        (_, Some(name)) => (None, Some(name)),
+        (url, None) => (url.as_ref(), None),
     };
-    let url = c
-        .url
-        .as_deref()
+    let target = match (url, named) {
+        (_, Some(name)) => Some(saved.target(name)?),
+        (Some(url), None) => saved.target_for(url),
+        (None, None) => saved.current_target()?,
+    };
+    let url = url
+        .map(String::as_str)
         .or(target.map(|(_, t)| t.url.as_str()))
         .ok_or(
             "no Matara address: pass --url, e.g. --url https://matara.example.com, or set MATARA_URL",
@@ -301,7 +309,7 @@ fn connect(c: &Connection, token_from_env: bool) -> Result<api::Client, String> 
         api::rest_base(url).map_err(|e| format!("--url or MATARA_URL: {e}"))?
     };
     let token = match (&c.token, &c.token_file) {
-        (Some(_), Some(_)) if !token_from_env => {
+        (Some(_), Some(_)) if !from_env("token") => {
             return Err("give the token once: --token or --token-file, not both".to_owned());
         }
         (_, Some(path)) => {

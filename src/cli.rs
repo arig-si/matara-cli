@@ -41,6 +41,16 @@ pub struct Connection {
     )]
     pub url: Option<String>,
 
+    /// A saved target to use for this command only, e.g. docker
+    #[arg(
+        long,
+        value_name = "NAME",
+        env = "MATARA_TARGET",
+        global = true,
+        help_heading = "Connection"
+    )]
+    pub target: Option<String>,
+
     /// Access token
     #[arg(
         long,
