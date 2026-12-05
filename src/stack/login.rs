@@ -19,7 +19,7 @@ use std::{
 
 use clap::{Args, ValueEnum};
 use reqwest::blocking::Client;
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use super::{
     Settings, Where,
@@ -402,13 +402,19 @@ fn is_noise(text: &str) -> bool {
         || text.starts_with("Waiting for") && text.contains("callback")
 }
 
+fn each_provider(dir: &Path, settings: &Settings) -> Vec<(Provider, Result<Vec<Account>, String>)> {
+    let Ok(proxy) = Proxy::open(dir, settings) else {
+        return Vec::new();
+    };
+    [Provider::Claude, Provider::Codex]
+        .map(|p| (p, proxy.accounts(p)))
+        .into()
+}
+
 /// One line per provider for `matara docker status`; a proxy that cannot be asked is said, not hidden.
 pub fn print_signins(dir: &Path, settings: &Settings) {
-    let Ok(proxy) = Proxy::open(dir, settings) else {
-        return;
-    };
-    for p in [Provider::Claude, Provider::Codex] {
-        let line = match proxy.accounts(p) {
+    for (p, accounts) in each_provider(dir, settings) {
+        let line = match accounts {
             Ok(a) if a.is_empty() => format!("not signed in (matara docker login {})", p.name()),
             Ok(a) => format!(
                 "signed in as {}",
@@ -421,6 +427,22 @@ pub fn print_signins(dir: &Path, settings: &Settings) {
         };
         println!("Model proxy, {:<6} {line}", p.name());
     }
+}
+
+pub fn signins(dir: &Path, settings: &Settings) -> Vec<Value> {
+    each_provider(dir, settings)
+        .into_iter()
+        .map(|(p, accounts)| match accounts {
+            Ok(a) => {
+                let accounts: Vec<Value> = a
+                    .iter()
+                    .map(|a| json!({"account": a.who, "usable": a.usable, "status": a.status}))
+                    .collect();
+                json!({"provider": p.name(), "accounts": accounts, "error": null})
+            }
+            Err(e) => json!({"provider": p.name(), "accounts": [], "error": e}),
+        })
+        .collect()
 }
 
 #[cfg(test)]

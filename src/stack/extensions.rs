@@ -419,15 +419,26 @@ pub(super) fn remove_state(dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
+pub(super) fn enabled_services(dir: &Path) -> Result<Vec<String>, String> {
+    let mut services = Vec::new();
+    for entry in CATALOG {
+        if entry.load(dir)?.is_some_and(|state| state.enabled) {
+            services.push(entry.service());
+        }
+    }
+    Ok(services)
+}
+
 pub(super) fn status(
     dir: &Path,
     url: &str,
     services: &[(String, String, String)],
-) -> Result<(), String> {
+) -> Result<Vec<(&'static str, &'static str)>, String> {
     let matara_running = services
         .iter()
         .any(|(name, state, _)| name == "matara" && state == "running");
     let mut registrations = None;
+    let mut statuses = Vec::new();
     for entry in CATALOG {
         let state = entry.load(dir)?;
         let service = entry.service();
@@ -460,7 +471,7 @@ pub(super) fn status(
                 }
             }
         };
-        println!("Extension {}: {status}", entry.name);
+        statuses.push((entry.name, status));
     }
-    Ok(())
+    Ok(statuses)
 }

@@ -25,6 +25,7 @@ use clap::{CommandFactory, FromArgMatches, error::ErrorKind, parser::ValueSource
 use serde_json::{Value, json};
 
 use cli::{Cli, Command, Connection, FloorCommand, WorkOrderCommand};
+use stack::DockerCommand;
 
 fn main() -> ExitCode {
     let matches = match Cli::command().try_get_matches() {
@@ -47,21 +48,24 @@ fn main() -> ExitCode {
         Ok(c) => c,
         Err(e) => e.exit(),
     };
-    match &cli.command {
-        Command::Docker { command } => return report(stack::run(command)),
-        Command::Use { name } => return report(use_target(name)),
-        _ => {}
-    }
     let leaf = std::iter::successors(Some(&matches), |m| m.subcommand().map(|(_, m)| m))
         .last()
         .expect("the root command has matches");
-    // `show` and `list` are for reading: text unless -o says otherwise.
+    // `show`, `list` and `docker status` are for reading: text unless -o says otherwise.
     let output = match &cli.command {
         Command::WorkOrder {
             command: WorkOrderCommand::Show(_) | WorkOrderCommand::List(_),
+        }
+        | Command::Docker {
+            command: DockerCommand::Status(_),
         } if leaf.value_source("output") == Some(ValueSource::DefaultValue) => cli::Output::Text,
         _ => cli.output,
     };
+    match &cli.command {
+        Command::Docker { command } => return report(stack::run(command, output)),
+        Command::Use { name } => return report(use_target(name)),
+        _ => {}
+    }
     let from_env = |id: &str| leaf.value_source(id) == Some(ValueSource::EnvVariable);
 
     // A Floor folder is checked before an address or a token is needed.

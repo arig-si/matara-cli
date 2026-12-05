@@ -6,6 +6,7 @@ All notable changes to matara-cli are listed here. The format follows [Keep a Ch
 
 ### Added
 
+- `matara docker status --output json` prints the stack's name, address, services and whether it is `running`, with its Extensions, external model proxy and provider sign-ins, for programs to read. Without `--output`, status prints text as before.
 - `matara docker --name NAME` (or `MATARA_STACK_NAME`) names a local stack, so several stacks can run on one machine. The name gives the stack's folder `~/.matara/NAME`, its Docker project and its target; without it the stack is `docker`, as before. `matara docker status` shows the name. (#13)
 - `--target NAME` (or `MATARA_TARGET`) uses a saved target for one command and leaves the selected target as it is. (#13)
 

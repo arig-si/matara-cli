@@ -15,8 +15,12 @@ use std::{
 };
 
 use clap::{Args, Subcommand};
+use serde_json::{Value, json};
 
-use crate::config::{self, write_file};
+use crate::{
+    cli::Output,
+    config::{self, write_file},
+};
 use docker::Compose;
 use settings::Settings;
 
@@ -190,11 +194,11 @@ pub struct DownArgs {
     yes: bool,
 }
 
-pub fn run(command: &DockerCommand) -> Result<(), String> {
+pub fn run(command: &DockerCommand, output: Output) -> Result<(), String> {
     match command {
         DockerCommand::Up(a) => up(a),
         DockerCommand::Down(a) => down(a),
-        DockerCommand::Status(a) => status(a),
+        DockerCommand::Status(a) => status(a, output),
         DockerCommand::Extension(a) => extensions::run(a),
         DockerCommand::Login(a) => login::run(&a.at.path()?, a),
     }
@@ -600,7 +604,7 @@ fn confirm() -> Result<bool, String> {
     Ok(line.trim().eq_ignore_ascii_case("yes"))
 }
 
-fn status(at: &Where) -> Result<(), String> {
+fn status(at: &Where, output: Output) -> Result<(), String> {
     docker::preflight()?;
     let dir = &at.path()?;
     let compose = at.compose()?;
@@ -613,13 +617,30 @@ fn status(at: &Where) -> Result<(), String> {
     };
     let services = compose.services()?;
     let url = format!("http://localhost:{port}");
-    println!("Stack: {}", at.stack_name());
+    match output {
+        Output::Json => {
+            let data = status_data(at.stack_name(), dir, &url, &s, &services)?;
+            println!("{}", json!({ "data": data }));
+            Ok(())
+        }
+        Output::Text => print_status(at.stack_name(), dir, &url, &s, &services),
+    }
+}
+
+fn print_status(
+    stack_name: &str,
+    dir: &Path,
+    url: &str,
+    s: &Settings,
+    services: &[(String, String, String)],
+) -> Result<(), String> {
+    println!("Stack: {stack_name}");
     if services.is_empty() {
         println!("Stopped. `matara docker up` starts it again.");
-        return extensions::status(dir, &url, &services);
+        return print_extensions(dir, url, services);
     }
     let width = services.iter().map(|(s, _, _)| s.len()).max().unwrap_or(0);
-    for (service, state, health) in &services {
+    for (service, state, health) in services {
         let health = if health.is_empty() {
             String::new()
         } else {
@@ -627,12 +648,75 @@ fn status(at: &Where) -> Result<(), String> {
         };
         println!("{service:<width$}  {state}{health}");
     }
-    extensions::status(dir, &url, &services)?;
+    print_extensions(dir, url, services)?;
     println!("Address: {url}");
     if let Some(address) = s.get(EXTERNAL_PROXY_URL) {
         println!("External model proxy: {address}");
     } else {
-        login::print_signins(dir, &s);
+        login::print_signins(dir, s);
     }
     Ok(())
+}
+
+fn print_extensions(
+    dir: &Path,
+    url: &str,
+    services: &[(String, String, String)],
+) -> Result<(), String> {
+    for (name, status) in extensions::status(dir, url, services)? {
+        println!("Extension {name}: {status}");
+    }
+    Ok(())
+}
+
+fn status_data(
+    stack_name: &str,
+    dir: &Path,
+    url: &str,
+    s: &Settings,
+    services: &[(String, String, String)],
+) -> Result<Value, String> {
+    let external = s.get(EXTERNAL_PROXY_URL);
+    let mut expected: Vec<String> = ["postgres", "matara", "matara-docker"]
+        .map(str::to_owned)
+        .into();
+    if external.is_none() {
+        expected.push("model-proxy".to_owned());
+    }
+    expected.extend(extensions::enabled_services(dir)?);
+    let extensions: Vec<Value> = extensions::status(dir, url, services)?
+        .into_iter()
+        .map(|(name, status)| json!({"name": name, "status": status}))
+        .collect();
+    let sign_ins = if services.is_empty() {
+        Vec::new()
+    } else {
+        login::signins(dir, s)
+    };
+    let rows: Vec<Value> = services
+        .iter()
+        .map(|(name, state, health)| {
+            let health = Some(health).filter(|health| !health.is_empty());
+            json!({"name": name, "state": state, "health": health})
+        })
+        .collect();
+    Ok(json!({
+        "stack": stack_name,
+        "address": url,
+        "running": is_running(&expected, services),
+        "services": rows,
+        "extensions": extensions,
+        "external_model_proxy": external,
+        "sign_ins": sign_ins,
+    }))
+}
+
+fn is_running(expected: &[String], services: &[(String, String, String)]) -> bool {
+    expected.iter().all(|wanted| {
+        let mut up = services
+            .iter()
+            .filter(|(name, state, _)| name == wanted && state == "running")
+            .peekable();
+        up.peek().is_some() && up.all(|(_, _, health)| health != "unhealthy")
+    })
 }
