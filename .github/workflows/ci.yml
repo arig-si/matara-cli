@@ -37,7 +37,7 @@ jobs:
   # passed. Releases, version tags and "latest" belong to release.yml.
   build:
     needs: check
-    if: github.event_name == 'push'
+
     uses: ./.github/workflows/build.yml
 
   publish:
@@ -62,7 +62,7 @@ jobs:
           ls -l
           files=()
           for f in matara-*.tar.gz; do files+=("$f:application/gzip"); done
-          oras push "ghcr.io/arig-si/matara-cli:$GITHUB_SHA" \
+          oras push "ghcr.io/arig-si/matara-cli:dryrun-$GITHUB_SHA" \
             --artifact-type application/vnd.arig-si.matara-cli.v1 \
             --annotation "org.opencontainers.image.source=https://github.com/$GITHUB_REPOSITORY" \
             --annotation "org.opencontainers.image.revision=$GITHUB_SHA" \
