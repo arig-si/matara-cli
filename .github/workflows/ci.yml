@@ -32,7 +32,7 @@ jobs:
       - run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - run: cargo test --locked --workspace
 
-  # Every commit on main gets the four release tarballs, built as a release builds
+  # Every commit on main gets the three release tarballs, built as a release builds
   # them, as an OCI artifact at ghcr.io/arig-si/matara-cli:<full SHA>, once check has
   # passed. Releases, version tags and "latest" belong to release.yml.
   build:
