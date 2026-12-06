@@ -1,6 +1,6 @@
 name: Build
 
-# The four release targets, built one way for a release (release.yml) and for every
+# The three release targets, built one way for a release (release.yml) and for every
 # commit on main (ci.yml). Each target is uploaded as a workflow artifact named
 # after it, holding matara-<version>-<target>.tar.gz.
 
@@ -23,8 +23,6 @@ jobs:
           # (aws-lc-sys) is compiled by the target's own musl-gcc and nothing is cross-compiled.
           - { target: aarch64-unknown-linux-musl, os: ubuntu-24.04-arm, musl: true,  run: true }
           - { target: aarch64-apple-darwin,       os: macos-15,         musl: false, run: true }
-          # Cross-compiled on the arm64 runner; not run here.
-          - { target: x86_64-apple-darwin,        os: macos-15,         musl: false, run: false }
     steps:
       - uses: actions/checkout@v5
 
