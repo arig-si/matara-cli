@@ -9,7 +9,9 @@ permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  # One group per commit on main: runs sharing a group wait for each other, and
+  # GitHub drops all but the newest waiting run, leaving commits without a binary.
+  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.sha }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
@@ -29,3 +31,40 @@ jobs:
       - run: cargo fmt --all --check
       - run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - run: cargo test --locked --workspace
+
+  # Every commit on main gets the four release tarballs, built as a release builds
+  # them, as an OCI artifact at ghcr.io/arig-si/matara-cli:<full SHA>, once check has
+  # passed. Releases, version tags and "latest" belong to release.yml.
+  build:
+    needs: check
+    if: github.event_name == 'push'
+    uses: ./.github/workflows/build.yml
+
+  publish:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/download-artifact@v5
+        with:
+          path: dist
+          pattern: "*-*-*"
+          merge-multiple: true
+      - uses: oras-project/setup-oras@v1
+      - run: oras login ghcr.io -u "${{ github.actor }}" --password-stdin <<< "${{ secrets.GITHUB_TOKEN }}"
+      - name: Push the tarballs under the commit
+        working-directory: dist
+        run: |
+          set -eu
+          ls -l
+          files=()
+          for f in matara-*.tar.gz; do files+=("$f:application/gzip"); done
+          oras push "ghcr.io/arig-si/matara-cli:$GITHUB_SHA" \
+            --artifact-type application/vnd.arig-si.matara-cli.v1 \
+            --annotation "org.opencontainers.image.source=https://github.com/$GITHUB_REPOSITORY" \
+            --annotation "org.opencontainers.image.revision=$GITHUB_SHA" \
+            --annotation "org.opencontainers.image.licenses=Apache-2.0" \
+            "${files[@]}"

@@ -7,7 +7,10 @@ use clap::{Args, Parser, Subcommand, ValueEnum};
 #[derive(Debug, Parser)]
 #[command(
     name = "matara",
-    version,
+    version = match option_env!("MATARA_BUILD_VERSION") {
+        Some(v) => v,
+        None => env!("CARGO_PKG_VERSION"),
+    },
     about = "Work with a Matara from the terminal"
 )]
 pub struct Cli {
