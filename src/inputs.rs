@@ -139,7 +139,7 @@ fn read(path: &Path, label: String, flag: &str) -> Result<Input, String> {
     })
 }
 
-/// A size for people: `512 B`, `1.2 KB`, `3.4 MB`.
+/// A size for users: `512 B`, `1.2 KB`, `3.4 MB`.
 pub fn human_size(bytes: u64) -> String {
     const UNITS: [&str; 4] = ["KB", "MB", "GB", "TB"];
     if bytes < 1000 {
@@ -252,7 +252,7 @@ mod tests {
     }
 
     #[test]
-    fn sizes_for_people() {
+    fn sizes_for_users() {
         assert_eq!(human_size(0), "0 B");
         assert_eq!(human_size(999), "999 B");
         assert_eq!(human_size(1234), "1.2 KB");

@@ -527,7 +527,7 @@ pub struct CreateArgs {
     #[arg(short, long, value_name = "TITLE")]
     pub title: Option<String>,
 
-    /// Customer email or person id, or `customer:` in the front matter [default: submitter]
+    /// Customer email or user id, or `customer:` in the front matter [default: submitter]
     #[arg(long, value_name = "USER")]
     pub customer: Option<String>,
 

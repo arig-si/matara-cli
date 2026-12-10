@@ -68,7 +68,7 @@ impl Compose {
         docker(&all.iter().map(String::as_str).collect::<Vec<_>>())
     }
 
-    /// Starts `docker compose <args>` with the person's terminal as its input and its output piped to the caller.
+    /// Starts `docker compose <args>` with the user's terminal as its input and its output piped to the caller.
     pub fn spawn(&self, args: &[&str]) -> Result<std::process::Child, String> {
         Command::new("docker")
             .args(self.command_line(args, false))
