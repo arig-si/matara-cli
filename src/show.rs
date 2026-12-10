@@ -27,7 +27,7 @@ use crate::{
 pub const WATCH_EVERY: Duration = Duration::from_secs(2);
 /// Reads that fail in a row before `--watch` gives up.
 const WATCH_FAILURES: usize = 10;
-/// History kinds that say something a person cares about; spend, sessions and cursors are left out.
+/// History kinds that say something a user cares about; spend, sessions and cursors are left out.
 const RECENT_KINDS: &[&str] = &[
     "submitted",
     "created",
@@ -210,7 +210,7 @@ pub struct Report {
     pub needs_you: Vec<Need>,
     pub trouble: Vec<Trouble>,
     pub recent: Vec<Recent>,
-    /// True when the Work Order has ended or waits for the person: `--watch` stops.
+    /// True when the Work Order has ended or waits for the user: `--watch` stops.
     pub settled: bool,
 }
 
@@ -768,7 +768,7 @@ pub(crate) fn indent_block(s: &str, by: &str) -> String {
         .join("\n")
 }
 
-/// The report as text for a person.
+/// The report as text for a user.
 pub fn render(r: &Report) -> String {
     let mut o = String::new();
     o.push_str(&format!("{}\n", r.title));

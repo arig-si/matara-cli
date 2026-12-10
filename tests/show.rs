@@ -210,7 +210,7 @@ fn watches_the_tree_until_an_ask_is_addressed_to_the_caller() {
             "/rest/v1/orders/order" => ok(json!({
                 "id":"order","title":"Example","state":"in_work","root_item_id":"root",
                 "floor_id":"floor","revision_id":"rev","budget_nano":10_000_000_000i64,
-                "spent_nano":2_500_000_000i64,"submitted_by":{"kind":"person","id":"owner"}
+                "spent_nano":2_500_000_000i64,"submitted_by":{"kind":"user","id":"owner"}
             })),
             "/rest/v1/orders/order/items?limit=100" => ok(json!([
                 {"id":"root","station_id":"plan","state":"in_work","title":"Example","commitment":"A plan"},

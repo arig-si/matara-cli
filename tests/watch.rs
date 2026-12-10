@@ -34,7 +34,7 @@ fn answer_from_watch(conflict: bool) {
                 "id":"order","root_item_id":"root","title":"Example","revision_id":"rev","floor_id":"floor",
                 "state": if done { "in_review" } else { "in_work" },
                 "spent_nano":1_000_000_000i64,"budget_nano":5_000_000_000i64,
-                "submitted_by":{"kind":"person","id":"owner"}
+                "submitted_by":{"kind":"user","id":"owner"}
             })),
             ("GET", "/rest/v1/items/root") => ok(if done {
                 json!({"id":"root","result":"Done.","returned_attachments":[{"label":"app.bundle","file_sha256":"digest"}]})
