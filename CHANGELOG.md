@@ -13,7 +13,7 @@ All notable changes to matara-cli are listed here. The format follows [Keep a Ch
 
 ### Changed
 
-- Say user instead of person in the help, README and code, following Matara's rename; `--customer` takes a user id or an email.
+- Say user instead of person in the help, README and code, following Matara's rename; `--customer` takes a user id or an email (#16)
 - `matara docker up` no longer selects the stack's target, even when none is selected: run `matara use docker` once, or pass `--target docker`. (#13)
 - `matara docker up` remembers the model proxy's port, like Matara's, and reuses both when no port flag is given. (#13)
 - `matara docker down --remove-data` also removes the stack's target and its folder, keeping files the CLI did not put there. (#13)
