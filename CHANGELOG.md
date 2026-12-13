@@ -6,7 +6,7 @@ All notable changes to matara-cli are listed here. The format follows [Keep a Ch
 
 ### Fixed
 
-- `matara wo show` works again with the current Matara: it no longer asks for the `retried` History kind, which Matara refuses. Recent now also shows Blockers raised and cleared (a retry clears one), closed Asks, Profile changes, new repositories and permission requests that cannot be approved. (#PR)
+- `matara wo show` works again with the current Matara: it no longer asks for the `retried` History kind, which Matara refuses. Recent now also shows Blockers raised and cleared (a retry clears one), closed Asks, Profile changes, new repositories and permission requests that cannot be approved. (#18)
 
 ### Added
 
