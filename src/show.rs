@@ -27,27 +27,6 @@ use crate::{
 pub const WATCH_EVERY: Duration = Duration::from_secs(2);
 /// Reads that fail in a row before `--watch` gives up.
 const WATCH_FAILURES: usize = 10;
-/// History kinds that say something a user cares about; spend, sessions and cursors are left out.
-const RECENT_KINDS: &[&str] = &[
-    "submitted",
-    "created",
-    "committed",
-    "pushed_back",
-    "amended",
-    "returned",
-    "accepted",
-    "rejected",
-    "paused",
-    "resumed",
-    "cancelled",
-    "ask_asked",
-    "ask_answered",
-    "approval_request_raised",
-    "approval_request_answered",
-    "approval_request_closed",
-    "retried",
-    "budget_changed",
-];
 const RECENT_SHOWN: usize = 8;
 const TITLE_WIDTH: usize = 52;
 const LIST_PAGE: usize = 20;
@@ -112,10 +91,7 @@ pub fn fetch(client: &Client, id: &str, fixed: &mut Option<Fixed>) -> Result<Sna
     let asks = open_asks(client, id, false)?;
     let asks_for_caller = open_asks(client, id, true)?;
     let approvals = waiting_approvals(client, id)?;
-    let kinds = RECENT_KINDS.join(",");
-    let response = client.get(&format!(
-        "{path}/history?order=desc&limit={RECENT_SHOWN}&kind={kinds}"
-    ))?;
+    let response = client.get(&format!("{path}/history?order=desc&limit={RECENT_SHOWN}"))?;
     let events = response["data"].as_array().cloned().unwrap_or_default();
     let pushed_back = if wo["state"] == "pushed_back" {
         root_events(client, id, &root, "pushed_back")?.pop()
@@ -498,6 +474,27 @@ fn sentence(
         "cancelled" => format!("{actor} cancelled {item}."),
         "ask_asked" => format!("{actor} made an Ask about {item}: {}", first("text")),
         "ask_answered" => format!("{actor} answered an Ask: {}", first("answer")),
+        "ask_closed" => match first("reason") {
+            reason if reason.is_empty() => format!("An Ask about {item} was closed."),
+            reason => format!("An Ask about {item} was closed: the item was {reason}."),
+        },
+        "blocker_raised" => {
+            let why = match text(d, "reason").as_str() {
+                "gave_up" => "its agent gave up".to_owned(),
+                "crashes" => "its runner kept crashing".to_owned(),
+                "not_responding" => "its runner stopped responding".to_owned(),
+                "image_incompatible" => "its Station image is incompatible".to_owned(),
+                _ => first("reason"),
+            };
+            match first("detail") {
+                detail if detail.is_empty() => format!("{item} was blocked: {why}."),
+                detail => format!("{item} was blocked: {why} · {detail}"),
+            }
+        }
+        "blocker_cleared" => match first("reason") {
+            reason if reason.is_empty() => format!("{actor} cleared the Blocker on {item}."),
+            reason => format!("{actor} cleared the Blocker on {item}: {reason}"),
+        },
         "approval_request_raised" => approval("requested approval for", ""),
         "approval_request_answered" => {
             let action = shown(d, "action");
@@ -513,8 +510,20 @@ fn sentence(
             "closed an approval request for",
             &shown(d, "close_reason").replace('_', " "),
         ),
-        "retried" => format!("{actor} retried {item}."),
+        "approval_untranslatable" => {
+            approval("made a permission request that cannot be approved for", "")
+        }
         "budget_changed" => format!("{actor} changed the budget of {item}."),
+        "profile_changed" => match first("profile") {
+            profile if profile.is_empty() => format!("{actor} changed the Profile of {item}."),
+            profile => format!("{actor} changed the Profile of {item} to {profile}."),
+        },
+        "repository_created" => {
+            format!(
+                "{actor} created the repository {} for {item}.",
+                first("name")
+            )
+        }
         other => format!("{actor}: {}", printable(other)),
     }
 }
@@ -1145,6 +1154,90 @@ mod tests {
         assert!(t.is_empty(), "a long quiet turn is not trouble: {t:?}");
 
         assert!(trouble_of(&item("accepted"), "builder", false, now()).is_empty());
+    }
+
+    fn said(kind: &str, detail: Value) -> String {
+        let event =
+            json!({"kind": kind, "work_item_id": "i1", "actor": {"name": "Ada"}, "detail": detail});
+        sentence(
+            &event,
+            &HashMap::from([("i1".to_owned(), "Build it".to_owned())]),
+            &HashMap::new(),
+        )
+    }
+
+    #[test]
+    fn knows_every_history_kind() {
+        for kind in [
+            "submitted",
+            "created",
+            "committed",
+            "pushed_back",
+            "amended",
+            "returned",
+            "accepted",
+            "rejected",
+            "cancelled",
+            "paused",
+            "resumed",
+            "budget_changed",
+            "profile_changed",
+            "ask_asked",
+            "ask_answered",
+            "ask_closed",
+            "blocker_raised",
+            "blocker_cleared",
+            "repository_created",
+            "approval_request_raised",
+            "approval_request_answered",
+            "approval_request_closed",
+            "approval_untranslatable",
+        ] {
+            let said = said(kind, json!({}));
+            assert_ne!(said, format!("Ada: {kind}"));
+        }
+    }
+
+    #[test]
+    fn says_what_happened_to_a_blocker() {
+        assert_eq!(
+            said(
+                "blocker_raised",
+                json!({"reason": "gave_up", "detail": "setup failed (exit 17)"})
+            ),
+            "“Build it” was blocked: its agent gave up · setup failed (exit 17)"
+        );
+        assert_eq!(
+            said("blocker_cleared", json!({})),
+            "Ada cleared the Blocker on “Build it”."
+        );
+        assert_eq!(
+            said("blocker_cleared", json!({"reason": "Fixed the image."})),
+            "Ada cleared the Blocker on “Build it”: Fixed the image."
+        );
+    }
+
+    #[test]
+    fn says_what_else_happened() {
+        assert_eq!(
+            said("ask_closed", json!({"reason": "cancelled"})),
+            "An Ask about “Build it” was closed: the item was cancelled."
+        );
+        assert_eq!(
+            said("profile_changed", json!({"profile": "large"})),
+            "Ada changed the Profile of “Build it” to large."
+        );
+        assert_eq!(
+            said("repository_created", json!({"name": "site"})),
+            "Ada created the repository site for “Build it”."
+        );
+        assert_eq!(
+            said(
+                "approval_untranslatable",
+                json!({"tool_name": "write_file"})
+            ),
+            "Ada made a permission request that cannot be approved for “Build it” · write_file."
+        );
     }
 
     #[test]

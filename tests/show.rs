@@ -235,33 +235,20 @@ fn watches_the_tree_until_an_ask_is_addressed_to_the_caller() {
                 })
             }
             "/rest/v1/approval-requests?work_order_id=order&limit=100" => ok(json!([])),
-            path if path.starts_with("/rest/v1/orders/order/history?order=desc&limit=8&kind=") => {
-                let kinds = path.split_once("&kind=").unwrap().1;
-                for kind in [
-                    "ask_asked",
-                    "ask_answered",
-                    "approval_request_raised",
-                    "approval_request_answered",
-                    "approval_request_closed",
-                ] {
-                    assert!(kinds.split(',').any(|requested| requested == kind));
-                }
-                assert!(!kinds.split(',').any(|requested| requested == "ask_closed"));
-                ok(json!([
-                    {"kind":"ask_answered","work_item_id":"root","at":"2026-11-29T12:05:00Z",
-                     "actor":{"name":"owner@example.com"},"detail":{"ask_id":"earlier","answer":"Configured port 42."}},
-                    {"kind":"ask_asked","work_item_id":"root","at":"2026-11-29T12:04:00Z",
-                     "actor":{"name":"Planner"},"detail":{"ask_id":"earlier","text":"Use port 42."}},
-                    {"kind":"approval_request_closed","work_item_id":"child","at":"2026-11-29T12:03:00Z",
-                     "actor":{"name":"build"},"detail":{"tool_name":"write_file","close_reason":"callback_lost"}},
-                    {"kind":"approval_request_answered","work_item_id":"child","at":"2026-11-29T12:02:00Z",
-                     "actor":{"name":"owner@example.com"},"detail":{"tool_name":"read_file","action":"allow_for_work_item"}},
-                    {"kind":"approval_request_raised","work_item_id":"child","at":"2026-11-29T12:01:00Z",
-                     "actor":{"name":"build"},"detail":{"tool_name":"read_file"}},
-                    {"kind":"committed","work_item_id":"root","at":"2026-11-29T12:00:00Z",
-                     "actor":{"name":"Planner"},"from_state":"in_handoff","to_state":"in_work"}
-                ]))
-            }
+            "/rest/v1/orders/order/history?order=desc&limit=8" => ok(json!([
+                {"kind":"ask_answered","work_item_id":"root","at":"2026-11-29T12:05:00Z",
+                 "actor":{"name":"owner@example.com"},"detail":{"ask_id":"earlier","answer":"Configured port 42."}},
+                {"kind":"ask_asked","work_item_id":"root","at":"2026-11-29T12:04:00Z",
+                 "actor":{"name":"Planner"},"detail":{"ask_id":"earlier","text":"Use port 42."}},
+                {"kind":"approval_request_closed","work_item_id":"child","at":"2026-11-29T12:03:00Z",
+                 "actor":{"name":"build"},"detail":{"tool_name":"write_file","close_reason":"callback_lost"}},
+                {"kind":"approval_request_answered","work_item_id":"child","at":"2026-11-29T12:02:00Z",
+                 "actor":{"name":"owner@example.com"},"detail":{"tool_name":"read_file","action":"allow_for_work_item"}},
+                {"kind":"approval_request_raised","work_item_id":"child","at":"2026-11-29T12:01:00Z",
+                 "actor":{"name":"build"},"detail":{"tool_name":"read_file"}},
+                {"kind":"committed","work_item_id":"root","at":"2026-11-29T12:00:00Z",
+                 "actor":{"name":"Planner"},"from_state":"in_handoff","to_state":"in_work"}
+            ])),
             _ => panic!("unexpected {uri}"),
         }
     });

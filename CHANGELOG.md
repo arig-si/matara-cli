@@ -4,6 +4,10 @@ All notable changes to matara-cli are listed here. The format follows [Keep a Ch
 
 ## [Unreleased]
 
+### Fixed
+
+- `matara wo show` works again with the current Matara: it no longer asks for the `retried` History kind, which Matara refuses. Recent now also shows Blockers raised and cleared (a retry clears one), closed Asks, Profile changes, new repositories and permission requests that cannot be approved. (#PR)
+
 ### Added
 
 - Every commit on `main` publishes the three release tarballs at `ghcr.io/arig-si/matara-cli:<commit SHA>`, for anyone to download with `oras pull`. Such a build reports a version like `0.3.0-dev.abc1234`. (#15)
