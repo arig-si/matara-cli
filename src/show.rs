@@ -28,6 +28,7 @@ pub const WATCH_EVERY: Duration = Duration::from_secs(2);
 /// Reads that fail in a row before `--watch` gives up.
 const WATCH_FAILURES: usize = 10;
 const RECENT_SHOWN: usize = 8;
+const RECENT_READ: usize = 50;
 const TITLE_WIDTH: usize = 52;
 const LIST_PAGE: usize = 20;
 
@@ -91,7 +92,7 @@ pub fn fetch(client: &Client, id: &str, fixed: &mut Option<Fixed>) -> Result<Sna
     let asks = open_asks(client, id, false)?;
     let asks_for_caller = open_asks(client, id, true)?;
     let approvals = waiting_approvals(client, id)?;
-    let response = client.get(&format!("{path}/history?order=desc&limit={RECENT_SHOWN}"))?;
+    let response = client.get(&format!("{path}/history?order=desc&limit={RECENT_READ}"))?;
     let events = response["data"].as_array().cloned().unwrap_or_default();
     let pushed_back = if wo["state"] == "pushed_back" {
         root_events(client, id, &root, "pushed_back")?.pop()
@@ -510,9 +511,7 @@ fn sentence(
             "closed an approval request for",
             &shown(d, "close_reason").replace('_', " "),
         ),
-        "approval_untranslatable" => {
-            approval("made a permission request that cannot be approved for", "")
-        }
+        "approval_untranslatable" => approval("made an untranslatable approval request for", ""),
         "budget_changed" => format!("{actor} changed the budget of {item}."),
         "profile_changed" => match first("profile") {
             profile if profile.is_empty() => format!("{actor} changed the Profile of {item}."),
@@ -698,6 +697,7 @@ pub fn analyze(s: &Snapshot, now: DateTime<Utc>) -> Report {
     let recent: Vec<Recent> = s
         .events
         .iter()
+        .filter(|e| e["kind"] != "ask_closed")
         .take(RECENT_SHOWN)
         .map(|e| Recent {
             at: text(e, "at"),
@@ -1199,6 +1199,11 @@ mod tests {
     }
 
     #[test]
+    fn names_a_history_kind_it_does_not_know() {
+        assert_eq!(said("moved_to_mars", json!({})), "Ada: moved_to_mars");
+    }
+
+    #[test]
     fn says_what_happened_to_a_blocker() {
         assert_eq!(
             said(
@@ -1236,7 +1241,7 @@ mod tests {
                 "approval_untranslatable",
                 json!({"tool_name": "write_file"})
             ),
-            "Ada made a permission request that cannot be approved for “Build it” · write_file."
+            "Ada made an untranslatable approval request for “Build it” · write_file."
         );
     }
 

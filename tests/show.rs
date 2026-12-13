@@ -235,7 +235,9 @@ fn watches_the_tree_until_an_ask_is_addressed_to_the_caller() {
                 })
             }
             "/rest/v1/approval-requests?work_order_id=order&limit=100" => ok(json!([])),
-            "/rest/v1/orders/order/history?order=desc&limit=8" => ok(json!([
+            "/rest/v1/orders/order/history?order=desc&limit=50" => ok(json!([
+                {"kind":"ask_closed","work_item_id":"root","at":"2026-11-29T12:06:00Z",
+                 "actor":{"name":"Matara"},"detail":{"ask_id":"other","reason":"accepted"}},
                 {"kind":"ask_answered","work_item_id":"root","at":"2026-11-29T12:05:00Z",
                  "actor":{"name":"owner@example.com"},"detail":{"ask_id":"earlier","answer":"Configured port 42."}},
                 {"kind":"ask_asked","work_item_id":"root","at":"2026-11-29T12:04:00Z",
