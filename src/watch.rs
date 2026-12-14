@@ -279,6 +279,8 @@ fn render(v: &View, can_answer: bool) -> String {
             if let Some(tail) = &b.setup_output {
                 s.push_str(&format!("Setup output:\n{}\n", indent(tail, "  ")));
             }
+        }
+        if !v.blockers.is_empty() {
             s.push_str(&format!(
                 "To retry, run:\n  matara wo retry {}\n",
                 printable(&v.root_item_id)

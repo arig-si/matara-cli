@@ -178,7 +178,8 @@ fn answers_the_displayed_approval_while_paused_or_blocked() {
         };
         let mut root = json!({"id":"root","state":state,"approval_waiting":phase < 3});
         if matches!(phase, 1 | 2) {
-            root["blockers"] = json!([{"reason": "crashes", "detail": "Runner paused",
+            root["blockers"] = json!([{"id": "blk_01jd0000000000000000000000", "item_id": "root",
+                "reason": "crashes", "detail": "Runner paused", "raised_by": "runtime",
                 "raised_at": "2026-11-29T12:00:00Z", "cleared_at": null}]);
         }
         let row = |id| {
@@ -318,7 +319,10 @@ fn answers_the_displayed_approval_while_paused_or_blocked() {
     assert!(show.status.success(), "{show:?}");
     let shown = String::from_utf8(show.stdout).unwrap();
     assert!(shown.contains("State   Waiting for an approval"), "{shown}");
-    assert!(shown.contains("The Work Order is blocked"), "{shown}");
+    assert!(
+        shown.contains("is blocked: its runner kept crashing\n    Run: matara wo retry root"),
+        "{shown}"
+    );
     writeln!(input, "reject").unwrap();
     wait_for("ApprovalRequest was already answered");
     wait_for("[a1] ApprovalRequest replacement");
@@ -339,8 +343,13 @@ fn stops_at_an_open_root_blocker_with_its_setup_output_and_retry_command() {
             })),
             "/rest/v1/items/root" => ok(
                 json!({"id":"root","setup_output":"config missing","run":null,
-                "blockers":[{"reason":"gave_up","detail":"setup failed (exit 17)",
-                    "raised_at":"2026-11-29T12:00:00Z","cleared_at":null}]}),
+                "blockers":[
+                    {"id":"blk_01jd0000000000000000000000","item_id":"root","reason":"gave_up",
+                        "detail":"setup failed (exit 17)","raised_by":"runtime",
+                        "raised_at":"2026-11-29T12:00:00Z","cleared_at":null},
+                    {"id":"blk_01jd0000000000000000000001","item_id":"root","reason":"crashes",
+                        "detail":null,"raised_by":"runtime",
+                        "raised_at":"2026-11-29T12:01:00Z","cleared_at":null}]}),
             ),
             "/rest/v1/orders/order/asks?state=open&addressed_to=me&limit=100"
             | "/rest/v1/revisions/rev/stations?limit=100"
@@ -354,10 +363,15 @@ fn stops_at_an_open_root_blocker_with_its_setup_output_and_retry_command() {
     for text in [
         "The Work Order is blocked: its agent gave up (setup failed (exit 17))",
         "Setup output:\n  config missing",
-        "matara wo retry root",
+        "The Work Order is blocked: its runner kept crashing",
     ] {
         assert!(stderr.contains(text), "{stderr}");
     }
+    assert_eq!(
+        stderr.matches("matara wo retry root").count(),
+        1,
+        "{stderr}"
+    );
 }
 
 #[test]

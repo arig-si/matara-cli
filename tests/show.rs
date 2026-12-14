@@ -10,6 +10,19 @@ use std::sync::{
     atomic::{AtomicUsize, Ordering},
 };
 
+fn blocker(item_id: &str, reason: &str, detail: &str) -> Value {
+    json!({"id": "blk_01jd0000000000000000000000", "item_id": item_id, "reason": reason,
+        "detail": detail, "raised_by": "runtime", "raised_at": "2026-11-29T12:00:00Z",
+        "cleared_at": null})
+}
+
+fn run(number: u32, value: &str, reason: Option<&str>, crashes: u32) -> Value {
+    json!({"number": number, "session": null, "heard": null, "not_responding": null,
+        "silences": 0, "parked_since": null,
+        "state": {"value": value, "run": 1, "since": "2026-11-29T12:00:00Z", "reason": reason,
+            "waiting_for": null, "crashes": crashes}})
+}
+
 #[test]
 fn shows_a_setup_failure_as_blocked_with_its_exact_authorized_tail() {
     const TAIL: &str = "preparing tools\n\n  config missing\t☃\n";
@@ -26,9 +39,8 @@ fn shows_a_setup_failure_as_blocked_with_its_exact_authorized_tail() {
                 let mut root = json!({"id": "root", "station_id": "build", "state": "in_handoff",
                     "title": "Prepare tools", "blockers": [], "run": null});
                 if id != "normal" {
-                    root["blockers"] = json!([{"id": "blk", "item_id": "root", "reason": "gave_up",
-                        "detail": "setup failed (exit 17)", "raised_by": "runtime",
-                        "raised_at": "2026-11-29T12:00:00Z", "cleared_at": null}]);
+                    root["blockers"] =
+                        json!([blocker("root", "gave_up", "setup failed (exit 17)")]);
                     if id == "blocked" {
                         root["setup_output"] = json!(TAIL);
                     }
@@ -77,10 +89,12 @@ fn shows_a_setup_failure_as_blocked_with_its_exact_authorized_tail() {
     );
     assert!(!text.contains("starting"), "{text}");
     assert!(
-        text.contains("    To retry, run:\n    matara wo retry root\n"),
+        text.contains(
+            "  build, “Prepare tools” is blocked: its agent gave up\n    Run: matara wo retry root\n"
+        ),
         "{text}"
     );
-    assert!(text.contains("    Run: matara wo retry root\n"), "{text}");
+    assert_eq!(text.matches("matara wo retry").count(), 1, "{text}");
     let watch = run(&["show", "blocked", "--watch", "-o", "text"]);
     assert!(watch.contains(&text), "{watch}");
     assert!(watch.contains("Stopped watching:"), "{watch}");
@@ -134,15 +148,12 @@ fn shows_image_rejection_reasons_and_item_retry_commands_in_show_and_watch() {
             })),
             "/rest/v1/orders/order/items?limit=100" => ok(json!([{
                 "id": "root", "station_id": "build", "title": "Prepare tools", "state": "in_work",
-                "blockers": [{"reason": "image_incompatible", "detail": REASON,
-                    "raised_at": "2026-11-29T12:00:00Z", "cleared_at": null}],
-                "run": {"number": 1, "session": null, "not_responding": null,
-                    "state": {"value": "image_incompatible", "run": 1, "reason": REASON, "crashes": 0}}
+                "blockers": [blocker("root", "image_incompatible", REASON)],
+                "run": run(1, "image_incompatible", Some(REASON), 0)
             }, {
                 "id": "child", "parent_id": "root", "station_id": "build",
                 "title": "Build with custom tools", "state": "in_work",
-                "blockers": [{"reason": "image_incompatible", "detail": CHILD_REASON,
-                    "raised_at": null, "cleared_at": null}],
+                "blockers": [blocker("child", "image_incompatible", CHILD_REASON)],
                 "run": null
             }])),
             "/rest/v1/revisions/rev/stations?limit=100" => {
@@ -185,7 +196,7 @@ fn shows_image_rejection_reasons_and_item_retry_commands_in_show_and_watch() {
         let commands: Vec<_> = text
             .lines()
             .map(str::trim)
-            .filter(|line| line.starts_with("matara wo retry "))
+            .filter_map(|line| line.strip_prefix("Run: "))
             .collect();
         assert_eq!(commands, ["matara wo retry root", "matara wo retry child"]);
     }
@@ -196,13 +207,79 @@ fn shows_image_rejection_reasons_and_item_retry_commands_in_show_and_watch() {
     assert!(output.status.success());
     let report: Value = serde_json::from_slice(&output.stdout).unwrap();
     let child = &report["trouble"][1];
+    assert_eq!(child["item"], "Build with custom tools");
+    let what = child["what"].as_str().unwrap();
+    assert!(
+        what.starts_with(&format!(
+            "blocked: its Station image is incompatible ({CHILD_REASON}), since "
+        )),
+        "{what}"
+    );
     assert_eq!(
-        *child,
+        report["needs_you"][1],
         json!({
-            "item": "Build with custom tools",
-            "station": "build",
-            "what": format!("blocked: its Station image is incompatible ({CHILD_REASON})")
+            "kind": "blocker",
+            "what": "build, “Build with custom tools” is blocked: its Station image is incompatible",
+            "text": "Fix the image before retrying.",
+            "command": "matara wo retry child"
         })
+    );
+}
+
+#[test]
+fn stops_at_a_blocked_child_and_drops_what_an_older_run_reported() {
+    let url = server(|method, uri, _| {
+        assert_eq!(method, "GET");
+        match uri {
+            "/rest/v1/orders/order" => ok(json!({
+                "id": "order", "root_item_id": "root", "title": "Example", "state": "in_work",
+                "floor_id": "floor", "revision_id": "rev", "blocked": false
+            })),
+            "/rest/v1/orders/order/items?limit=100" => ok(json!([
+                {"id": "root", "station_id": "build", "title": "Example", "state": "in_work",
+                    "blockers": [], "run": run(2, "crashed", Some("exit 1"), 1)},
+                {"id": "child", "parent_id": "root", "station_id": "build",
+                    "title": "Implement it", "state": "in_work",
+                    "blockers": [blocker("child", "crashes", "crashed 3 times"),
+                        blocker("child", "gave_up", "stuck")],
+                    "run": run(1, "crashed", Some("exit 1"), 3)}
+            ])),
+            "/rest/v1/revisions/rev/stations?limit=100" => {
+                ok(json!([{"id": "build", "name": "build"}]))
+            }
+            _ if uri.contains("/floors?")
+                || uri.contains("/revisions?")
+                || uri.contains("/asks?")
+                || uri.contains("/approval-requests?")
+                || uri.contains("/history?") =>
+            {
+                ok(json!([]))
+            }
+            _ => panic!("unexpected {uri}"),
+        }
+    });
+    let output = matara(&url, &["show", "order", "--watch", "-o", "json"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["settled"], true);
+    assert_eq!(
+        report["needs_you"],
+        json!([{
+            "kind": "blocker",
+            "what": "build, “Implement it” is blocked: its runner kept crashing, and its agent gave up",
+            "text": null,
+            "command": "matara wo retry child"
+        }])
+    );
+    let trouble = report["trouble"].as_array().unwrap();
+    assert_eq!(trouble.len(), 2, "{report}");
+    assert!(
+        trouble
+            .iter()
+            .all(|t| t["what"].as_str().unwrap().starts_with("blocked: ")),
+        "{report}"
     );
 }
 
@@ -219,10 +296,14 @@ fn watches_the_tree_until_an_ask_is_addressed_to_the_caller() {
                 "spent_nano":2_500_000_000i64,"submitted_by":{"kind":"user","id":"owner"}
             })),
             "/rest/v1/orders/order/items?limit=100" => ok(json!([
-                {"id":"root","station_id":"plan","state":"in_work","title":"Example","commitment":"A plan"},
+                {"id":"root","station_id":"plan","state":"in_work","title":"Example","commitment":"A plan",
+                 "blockers":[],"run":null},
                 {"id":"child","parent_id":"root","station_id":"build","state":"in_work","title":"Implement it",
-                 "run":{"number":1,"state":{"value":"crashed","run":1,"crashes":2},
-                    "not_responding":{"run":1,"since":"2026-11-29T12:00:00Z"}}}
+                 "blockers":[],"run":{"number":1,"session":null,"heard":null,"silences":1,
+                    "parked_since":null,
+                    "state":{"value":"crashed","run":1,"crashes":2,"reason":null,
+                        "waiting_for":null,"since":"2026-11-29T12:00:00Z"},
+                    "not_responding":{"run":1,"since":"2026-11-29T12:00:00Z","heard_at":null}}}
             ])),
             "/rest/v1/revisions/rev/stations?limit=100" => {
                 ok(json!([{"id":"plan","name":"planner"},{"id":"build","name":"build"}]))
