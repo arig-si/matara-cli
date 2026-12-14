@@ -11,27 +11,27 @@ use std::sync::{
 };
 
 #[test]
-fn shows_a_setup_failure_as_held_with_its_exact_authorized_tail() {
+fn shows_a_setup_failure_as_blocked_with_its_exact_authorized_tail() {
     const TAIL: &str = "preparing tools\n\n  config missing\t☃\n";
     let url = server(|method, uri, _| {
         assert_eq!(method, "GET");
         let path = uri.strip_prefix("/rest/v1/orders/").unwrap_or(uri);
         match path.split_once('/').unwrap_or((path, "")) {
-            (id @ ("held" | "private" | "normal"), "") => ok(json!({
+            (id @ ("blocked" | "private" | "normal"), "") => ok(json!({
                 "id": id, "title": "Prepare tools", "state": "in_handoff", "root_item_id": "root",
+                "blocked": id != "normal",
                 "floor_id": "floor", "revision_id": "rev"
             })),
-            (id @ ("held" | "private" | "normal"), "items?limit=100") => {
-                let mut root = json!({"id": "root", "station_id": "build", "state": "in_handoff", "title": "Prepare tools"});
+            (id @ ("blocked" | "private" | "normal"), "items?limit=100") => {
+                let mut root = json!({"id": "root", "station_id": "build", "state": "in_handoff",
+                    "title": "Prepare tools", "blockers": [], "run": null});
                 if id != "normal" {
-                    root["held_kind"] = json!("gave_up");
-                    root["held_detail"] = json!("setup failed (exit 17)");
-                    root["wanted"] = json!({"value": "idle", "reason": "held_gave_up", "detail": "setup failed (exit 17)"});
-                    if id == "held" {
+                    root["blockers"] = json!([{"id": "blk", "item_id": "root", "reason": "gave_up",
+                        "detail": "setup failed (exit 17)", "raised_by": "runtime",
+                        "raised_at": "2026-11-29T12:00:00Z", "cleared_at": null}]);
+                    if id == "blocked" {
                         root["setup_output"] = json!(TAIL);
                     }
-                } else {
-                    root["wanted"] = json!({"value": "running"});
                 }
                 ok(json!([root]))
             }
@@ -39,9 +39,9 @@ fn shows_a_setup_failure_as_held_with_its_exact_authorized_tail() {
                 ok(json!([{"id": "build", "name": "build"}]))
             }
             _ if uri == "/rest/v1/orders?order=desc&limit=20" => ok(json!([
-                {"id": "held", "title": "Prepare tools", "state": "in_handoff", "held_kind": "gave_up"},
-                {"id": "normal", "title": "Normal order", "state": "in_handoff", "held_kind": null},
-                {"id": "finished", "title": "Finished order", "state": "accepted", "held_kind": "gave_up"}
+                {"id": "blocked", "title": "Prepare tools", "state": "in_handoff", "blocked": true},
+                {"id": "normal", "title": "Normal order", "state": "in_handoff", "blocked": false},
+                {"id": "finished", "title": "Finished order", "state": "accepted", "blocked": true}
             ])),
             _ if uri.contains("/floors?")
                 || uri.contains("/revisions?")
@@ -64,11 +64,11 @@ fn shows_a_setup_failure_as_held_with_its_exact_authorized_tail() {
         String::from_utf8(output.stdout).unwrap()
     };
 
-    let text = run(&["show", "held", "-o", "text"]);
-    assert!(text.contains("State   Held\n"), "{text}");
-    assert!(text.contains("Prepare tools  held · $0.00\n"), "{text}");
+    let text = run(&["show", "blocked", "-o", "text"]);
+    assert!(text.contains("State   Blocked\n"), "{text}");
+    assert!(text.contains("Prepare tools  blocked · $0.00\n"), "{text}");
     assert!(
-        text.contains("held, nobody runs it: its agent gave up (setup failed (exit 17))"),
+        text.contains("blocked: its agent gave up (setup failed (exit 17))"),
         "{text}"
     );
     assert!(
@@ -76,25 +76,29 @@ fn shows_a_setup_failure_as_held_with_its_exact_authorized_tail() {
         "{text}"
     );
     assert!(!text.contains("starting"), "{text}");
-    assert!(!text.contains("matara wo retry"), "{text}");
-    let watch = run(&["show", "held", "--watch", "-o", "text"]);
+    assert!(
+        text.contains("    To retry, run:\n    matara wo retry root\n"),
+        "{text}"
+    );
+    assert!(text.contains("    Run: matara wo retry root\n"), "{text}");
+    let watch = run(&["show", "blocked", "--watch", "-o", "text"]);
     assert!(watch.contains(&text), "{watch}");
     assert!(watch.contains("Stopped watching:"), "{watch}");
 
     for args in [
-        ["show", "held", "-o", "json"].as_slice(),
-        &["show", "held", "--watch", "-o", "json"],
+        ["show", "blocked", "-o", "json"].as_slice(),
+        &["show", "blocked", "--watch", "-o", "json"],
     ] {
         let report: Value = serde_json::from_str(&run(args)).unwrap();
         assert_eq!(report["state"], "in_handoff");
-        assert_eq!(report["status"], "held");
-        assert_eq!(report["items"][0]["status"], "held");
+        assert_eq!(report["status"], "blocked");
+        assert_eq!(report["items"][0]["status"], "blocked");
         assert_eq!(report["trouble"][0]["setup_output"], TAIL);
         assert_eq!(report["settled"], true);
     }
 
     let private: Value = serde_json::from_str(&run(&["show", "private", "-o", "json"])).unwrap();
-    assert_eq!(private["status"], "held");
+    assert_eq!(private["status"], "blocked");
     assert!(private["trouble"][0].get("setup_output").is_none());
     let normal: Value = serde_json::from_str(&run(&["show", "normal", "-o", "json"])).unwrap();
     assert_eq!(normal["state"], "in_handoff");
@@ -110,9 +114,9 @@ fn shows_a_setup_failure_as_held_with_its_exact_authorized_tail() {
         .lines()
         .map(|line| line.split_whitespace().next().unwrap())
         .collect();
-    assert_eq!(states, ["held", "starting", "done"], "{list}");
+    assert_eq!(states, ["blocked", "starting", "done"], "{list}");
     let list: Value = serde_json::from_str(&run(&["list", "-o", "json"])).unwrap();
-    assert_eq!(list["work_orders"][0]["state"], "held");
+    assert_eq!(list["work_orders"][0]["state"], "blocked");
     assert_eq!(list["work_orders"][1]["state"], "in_handoff");
     assert_eq!(list["work_orders"][2]["state"], "accepted");
 }
@@ -126,18 +130,20 @@ fn shows_image_rejection_reasons_and_item_retry_commands_in_show_and_watch() {
         match uri {
             "/rest/v1/orders/order" => ok(json!({
                 "id": "order", "root_item_id": "root", "title": "Prepare tools",
-                "state": "in_work", "floor_id": "floor", "revision_id": "rev"
+                "state": "in_work", "floor_id": "floor", "revision_id": "rev", "blocked": true
             })),
             "/rest/v1/orders/order/items?limit=100" => ok(json!([{
                 "id": "root", "station_id": "build", "title": "Prepare tools", "state": "in_work",
-                "held_kind": "image_incompatible", "held_detail": REASON,
-                "wanted": {"value": "idle", "reason": "held_image_incompatible", "detail": REASON},
-                "actual": {"value": "image_incompatible", "run": 1, "reason": REASON, "crashes": 0}
+                "blockers": [{"reason": "image_incompatible", "detail": REASON,
+                    "raised_at": "2026-11-29T12:00:00Z", "cleared_at": null}],
+                "run": {"number": 1, "session": null, "not_responding": null,
+                    "state": {"value": "image_incompatible", "run": 1, "reason": REASON, "crashes": 0}}
             }, {
                 "id": "child", "parent_id": "root", "station_id": "build",
                 "title": "Build with custom tools", "state": "in_work",
-                "held_kind": "image_incompatible", "held_detail": CHILD_REASON,
-                "wanted": {"value": "idle", "reason": "held_image_incompatible", "detail": CHILD_REASON}
+                "blockers": [{"reason": "image_incompatible", "detail": CHILD_REASON,
+                    "raised_at": null, "cleared_at": null}],
+                "run": null
             }])),
             "/rest/v1/revisions/rev/stations?limit=100" => {
                 ok(json!([{"id": "build", "name": "build"}]))
@@ -195,7 +201,7 @@ fn shows_image_rejection_reasons_and_item_retry_commands_in_show_and_watch() {
         json!({
             "item": "Build with custom tools",
             "station": "build",
-            "what": format!("held, nobody runs it: its Station image is incompatible ({CHILD_REASON}). An explicit retry, amend, reject or cancel by the Station that ordered it clears the hold; the Floor Manager does that, or the API.")
+            "what": format!("blocked: its Station image is incompatible ({CHILD_REASON})")
         })
     );
 }
@@ -215,7 +221,8 @@ fn watches_the_tree_until_an_ask_is_addressed_to_the_caller() {
             "/rest/v1/orders/order/items?limit=100" => ok(json!([
                 {"id":"root","station_id":"plan","state":"in_work","title":"Example","commitment":"A plan"},
                 {"id":"child","parent_id":"root","station_id":"build","state":"in_work","title":"Implement it",
-                 "actual":{"value":"crashed","crashes":2},"not_responding":{"since":"2026-11-29T12:00:00Z"}}
+                 "run":{"number":1,"state":{"value":"crashed","run":1,"crashes":2},
+                    "not_responding":{"run":1,"since":"2026-11-29T12:00:00Z"}}}
             ])),
             "/rest/v1/revisions/rev/stations?limit=100" => {
                 ok(json!([{"id":"plan","name":"planner"},{"id":"build","name":"build"}]))

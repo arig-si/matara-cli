@@ -159,7 +159,7 @@ fn shows_the_root_push_back_and_stops() {
 }
 
 #[test]
-fn answers_the_displayed_approval_while_paused_or_held() {
+fn answers_the_displayed_approval_while_paused_or_blocked() {
     use std::{
         io::{BufRead, BufReader},
         sync::{atomic::AtomicUsize, mpsc},
@@ -178,8 +178,8 @@ fn answers_the_displayed_approval_while_paused_or_held() {
         };
         let mut root = json!({"id":"root","state":state,"approval_waiting":phase < 3});
         if matches!(phase, 1 | 2) {
-            root["held_kind"] = json!("held_crashes");
-            root["held_detail"] = json!("Runner paused");
+            root["blockers"] = json!([{"reason": "crashes", "detail": "Runner paused",
+                "raised_at": "2026-11-29T12:00:00Z", "cleared_at": null}]);
         }
         let row = |id| {
             json!({
@@ -194,6 +194,7 @@ fn answers_the_displayed_approval_while_paused_or_held() {
             ("GET", "/rest/v1/orders/order") => ok(json!({
                 "id":"order","root_item_id":"root","title":"Example","revision_id":"rev","floor_id":"floor",
                 "state": state,
+                "blocked": matches!(phase, 1 | 2),
                 "approval_waiting": phase < 3
             })),
             ("GET", "/rest/v1/items/root") => ok(root),
@@ -312,12 +313,12 @@ fn answers_the_displayed_approval_while_paused_or_held() {
     phase.store(1, Ordering::Relaxed);
     wait_for("State     waiting for an approval");
     wait_for("[a1] ApprovalRequest replacement");
-    wait_for("The Work Order is on hold: Runner paused.");
+    wait_for("The Work Order is blocked: its runner kept crashing (Runner paused)");
     let show = matara(&url, &["show", "order"]).output().unwrap();
     assert!(show.status.success(), "{show:?}");
     let shown = String::from_utf8(show.stdout).unwrap();
     assert!(shown.contains("State   Waiting for an approval"), "{shown}");
-    assert!(shown.contains("The Work Order is on hold"), "{shown}");
+    assert!(shown.contains("The Work Order is blocked"), "{shown}");
     writeln!(input, "reject").unwrap();
     wait_for("ApprovalRequest was already answered");
     wait_for("[a1] ApprovalRequest replacement");
@@ -325,6 +326,38 @@ fn answers_the_displayed_approval_while_paused_or_held() {
     wait_for("Answered ApprovalRequest replacement with allow_once");
     wait_for("State     accepted");
     assert!(child.wait().unwrap().success());
+}
+
+#[test]
+fn stops_at_an_open_root_blocker_with_its_setup_output_and_retry_command() {
+    let url = server(|method, uri, _| {
+        assert_eq!(method, "GET");
+        match uri {
+            "/rest/v1/orders/order" => ok(json!({
+                "id":"order","root_item_id":"root","state":"in_handoff","title":"Example",
+                "revision_id":"rev","blocked":true
+            })),
+            "/rest/v1/items/root" => ok(
+                json!({"id":"root","setup_output":"config missing","run":null,
+                "blockers":[{"reason":"gave_up","detail":"setup failed (exit 17)",
+                    "raised_at":"2026-11-29T12:00:00Z","cleared_at":null}]}),
+            ),
+            "/rest/v1/orders/order/asks?state=open&addressed_to=me&limit=100"
+            | "/rest/v1/revisions/rev/stations?limit=100"
+            | "/rest/v1/approval-requests?work_order_id=order&limit=100" => ok(json!([])),
+            _ => panic!("unexpected {uri}"),
+        }
+    });
+    let output = matara(&url, &["resume", "order"]).output().unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    for text in [
+        "The Work Order is blocked: its agent gave up (setup failed (exit 17))",
+        "Setup output:\n  config missing",
+        "matara wo retry root",
+    ] {
+        assert!(stderr.contains(text), "{stderr}");
+    }
 }
 
 #[test]
