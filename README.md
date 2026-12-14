@@ -170,7 +170,7 @@ matara wo list [--floor FLOOR] [--all]
 
 `answer-approval` sends an action for the ApprovalRequest ID shown by `show` or `resume`. The wire names are `allow_once`, `reject` and `allow_for_work_item`. Matara determines which are offered for each request and reports the available actions if it refuses your choice.
 
-`show` displays state, spend, the Floor's commitment, the item tree, **Needs you**, **Trouble** and **Recent**. The item tree shows Station, state, elapsed time and spend where available. **Needs you** lists waiting ApprovalRequests with their ID, Station, tool, full JSON arguments and offered actions. Trouble reflects what Matara has reported, such as a hold, a runner crash, a wait for infrastructure or a runner that is no longer responding. Recent shows the eight latest selected History events in descending order. `--watch` refreshes every two seconds until the Work Order ends or needs the customer.
+`show` displays state, spend, the Floor's commitment, the item tree, **Needs you**, **Trouble** and **Recent**. The item tree shows Station, state, elapsed time and spend where available. **Needs you** lists waiting ApprovalRequests with their ID, Station, tool, full JSON arguments and offered actions. It also lists each blocked Work Item with the Blocker's reason and its `matara wo retry` command. Trouble reflects what Matara has reported, such as a Blocker, a runner crash, a wait for infrastructure or a runner that is no longer responding. Recent shows the eight latest History events in descending order, leaving out closed Asks. `--watch` refreshes every two seconds until the Work Order ends or needs the customer.
 
 `list` shows the latest 20 Work Orders, newest first, with state, spend, age, title and id. `--all` follows every page. Both `show` and `list` default to text. Use `-o json` for structured output, with one compact object per poll for `show --watch`.
 
@@ -181,7 +181,7 @@ matara wo retry <item id> [--reason TEXT]
 matara wo budget <work order id> --add <USD>
 ```
 
-`retry` sends Matara a request to release the hold on the given Work Item, with an optional reason. `budget` applies the dollar amount to the Work Order's root item. You can also give a Work Item id directly. Use a decimal amount such as `0.30` with up to two decimal places. Both commands send the action without a prompt. Matara decides whether to allow it and the CLI prints any refusal.
+`retry` sends Matara a request to clear the Blocker on the given Work Item, with an optional reason. `budget` applies the dollar amount to the Work Order's root item. You can also give a Work Item id directly. Use a decimal amount such as `0.30` with up to two decimal places. Both commands send the action without a prompt. Matara decides whether to allow it and the CLI prints any refusal.
 
 ## Download and review a delivery
 
@@ -262,7 +262,7 @@ matara floor extension status Tickets -o text
 
 Floor readers can check the Default Revision or pass `--revision ID` to check another Revision of the Floor. The final status above prints `missing` and exits successfully. Loading and exporting work before registration. Submission requires all referenced Extensions to be registered. A Station with any `remote-acp` profile must omit both `extensions` and `setup`.
 
-The runner executes setup once before starting Codex or Claude Code, as the harness user in its home and working directory. The harness can read files the script creates. To pass environment variables to the harness and its shell, write assignments to the private file at `MATARA_ENV_FILE`. Only the setup script receives this path. Use one `NAME=value` assignment per line with a POSIX variable name. The first `=` separates the name from the literal value, and the last assignment to a name wins. A malformed assignment or a name beginning with `MATARA_` fails setup. Setup failure holds the Work Item before the harness starts. Authorized Work Order viewers can see the last lines of script output with `matara wo show`.
+The runner executes setup once before starting Codex or Claude Code, as the harness user in its home and working directory. The harness can read files the script creates. To pass environment variables to the harness and its shell, write assignments to the private file at `MATARA_ENV_FILE`. Only the setup script receives this path. Use one `NAME=value` assignment per line with a POSIX variable name. The first `=` separates the name from the literal value, and the last assignment to a name wins. A malformed assignment or a name beginning with `MATARA_` fails setup. Setup failure blocks the Work Item before the harness starts. Authorized Work Order viewers can see the last lines of script output with `matara wo show`.
 
 The setup script and local harness shell receive these variables.
 

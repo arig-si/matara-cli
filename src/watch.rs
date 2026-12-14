@@ -13,8 +13,8 @@ use crate::{
     api::{Client, Error, encode},
     money,
     show::{
-        WATCH_EVERY, approval_details, approval_heading, approval_wait_status,
-        indent_block as indent, station_names,
+        WATCH_EVERY, approval_details, approval_heading, approval_wait_status, blocker_why,
+        indent_block as indent, open_blockers, station_names,
     },
     term::printable,
     work_order::{
@@ -45,6 +45,13 @@ struct PushedBack {
 }
 
 #[derive(PartialEq)]
+struct Blocker {
+    why: String,
+    detail: String,
+    setup_output: Option<String>,
+}
+
+#[derive(PartialEq)]
 struct View {
     id: String,
     title: String,
@@ -56,7 +63,8 @@ struct View {
     approval_waiting: bool,
     returned: Option<Returned>,
     pushed_back: Option<PushedBack>,
-    hold: Option<String>,
+    root_item_id: String,
+    blockers: Vec<Blocker>,
 }
 
 impl View {
@@ -72,7 +80,7 @@ impl View {
             return !can_answer;
         }
         matches!(self.state.as_str(), "in_review" | "pushed_back" | "paused")
-            || self.hold.is_some()
+            || !self.blockers.is_empty()
             || (!can_answer && !self.asks.is_empty())
     }
 }
@@ -149,9 +157,18 @@ fn fetch(
         approval_waiting: wo["approval_waiting"] == true,
         returned,
         pushed_back,
-        hold: item["held_kind"]
-            .as_str()
-            .map(|kind| printable(item["held_detail"].as_str().unwrap_or(kind))),
+        root_item_id: root.to_owned(),
+        blockers: open_blockers(item)
+            .into_iter()
+            .map(|b| Blocker {
+                why: blocker_why(text(b, "reason")),
+                detail: printable(text(b, "detail")),
+                setup_output: item["setup_output"]
+                    .as_str()
+                    .filter(|tail| b["reason"] == "gave_up" && !tail.is_empty())
+                    .map(printable),
+            })
+            .collect(),
     })
 }
 
@@ -252,8 +269,23 @@ fn render(v: &View, can_answer: bool) -> String {
     if v.state == "paused" {
         s.push_str("The Work Order is paused because its budget ran out.\n");
     }
-    if let Some(hold) = &v.hold {
-        s.push_str(&format!("The Work Order is on hold: {hold}.\n"));
+    if !v.is_terminal() {
+        for b in &v.blockers {
+            s.push_str(&format!("The Work Order is blocked: {}", b.why));
+            if !b.detail.is_empty() {
+                s.push_str(&format!(" ({})", b.detail));
+            }
+            s.push('\n');
+            if let Some(tail) = &b.setup_output {
+                s.push_str(&format!("Setup output:\n{}\n", indent(tail, "  ")));
+            }
+        }
+        if !v.blockers.is_empty() {
+            s.push_str(&format!(
+                "To retry, run:\n  matara wo retry {}\n",
+                printable(&v.root_item_id)
+            ));
+        }
     }
     if !v.should_stop(can_answer) {
         s.push_str("Ctrl-C detaches; the Work Order goes on.\n");

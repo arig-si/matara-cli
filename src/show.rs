@@ -40,8 +40,56 @@ fn shown(v: &Value, k: &str) -> String {
     printable(&text(v, k))
 }
 
-fn visible_hold(state: &str, item_or_order: &Value) -> bool {
-    matches!(state, "in_handoff" | "in_work") && item_or_order["held_kind"].is_string()
+fn visibly_blocked(state: &str, blocked: bool) -> bool {
+    blocked && matches!(state, "in_handoff" | "in_work")
+}
+
+pub(crate) fn open_blockers(item: &Value) -> Vec<&Value> {
+    let mut open: Vec<_> = item["blockers"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|b| b["cleared_at"].is_null())
+        .collect();
+    open.sort_by_key(|b| when(b, "raised_at"));
+    open
+}
+
+fn blocked_need(item: &Value, station: &str) -> Option<Need> {
+    if matches!(text(item, "state").as_str(), "accepted" | "cancelled") {
+        return None;
+    }
+    let reasons: Vec<_> = open_blockers(item)
+        .iter()
+        .map(|b| text(b, "reason"))
+        .collect();
+    if reasons.is_empty() {
+        return None;
+    }
+    let why: Vec<_> = reasons.iter().map(|r| blocker_why(r)).collect();
+    Some(Need {
+        kind: "blocker".to_owned(),
+        what: format!(
+            "{station}, “{}” is blocked: {}",
+            short(&shown(item, "title"), 40),
+            why.join(", and ")
+        ),
+        text: reasons
+            .iter()
+            .any(|r| r == "image_incompatible")
+            .then(|| "Fix the image before retrying.".to_owned()),
+        command: Some(format!("matara wo retry {}", shown(item, "id"))),
+    })
+}
+
+pub(crate) fn blocker_why(reason: &str) -> String {
+    match reason {
+        "gave_up" => "its agent gave up".to_owned(),
+        "crashes" => "its runner kept crashing".to_owned(),
+        "not_responding" => "its runner stopped responding".to_owned(),
+        "image_incompatible" => "its Station image is incompatible".to_owned(),
+        _ => short(&printable(reason), 110),
+    }
 }
 
 fn nano(v: &Value, k: &str) -> i64 {
@@ -225,8 +273,6 @@ pub struct Trouble {
     pub what: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub setup_output: Option<String>,
-    #[serde(skip_serializing)]
-    retry_item_id: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -285,22 +331,54 @@ fn state_words(item: &Value, root: bool) -> (&'static str, &'static str) {
     }
 }
 
-/// Whether `item`'s session report belongs to the run the infrastructure reports: an older one is a late report of
-/// an earlier start and says nothing about now.
-fn current_session(item: &Value) -> Option<&Value> {
-    let s = item.get("session").filter(|s| s.is_object())?;
-    let a = item.get("actual").filter(|a| a.is_object())?;
-    (s["run"] == a["run"]).then_some(s)
+/// Whether the session report belongs to the current run: an older one is a late report of an earlier start and says
+/// nothing about now.
+fn current_session(run: &Value) -> Option<&Value> {
+    let s = run.get("session").filter(|s| s.is_object())?;
+    (s["run"] == run["number"]).then_some(s)
+}
+
+fn from_older_run(run: &Value) -> bool {
+    run["state"]["run"].as_i64() < run["number"].as_i64()
+}
+
+fn blocked_for(item: &Value, reason: &str) -> bool {
+    open_blockers(item).iter().any(|b| b["reason"] == reason)
+}
+
+fn run_words(item: &Value, now: DateTime<Utc>) -> Option<String> {
+    let blocked = !open_blockers(item).is_empty();
+    let run = &item["run"];
+    let state = &run["state"];
+    if !state.is_object() {
+        return (!blocked).then(|| "starting: no runner has reported yet".to_owned());
+    }
+    if from_older_run(run) {
+        return (!blocked).then(|| "starting: the new run has not reported yet".to_owned());
+    }
+    match text(state, "value").as_str() {
+        "running" if run["session"]["status"] == "gave_up" && blocked_for(item, "gave_up") => None,
+        "running" => session_words(run, now),
+        value @ ("suspended" | "stopped") => {
+            let reason = shown(state, "reason");
+            let reason = if reason.is_empty() {
+                String::new()
+            } else {
+                format!(": {}", short(&reason, 80))
+            };
+            let for_ = secs(when(state, "since"), now)
+                .map(|n| format!(" for {}", span(n)))
+                .unwrap_or_default();
+            Some(format!("its runner is {value}{for_}{reason}"))
+        }
+        _ => None,
+    }
 }
 
 /// What the agent last reported. A report is only repeated when it changes, so its age is how long the agent has
 /// been in that status, not a sign of silence.
-fn session_words(item: &Value, now: DateTime<Utc>) -> Option<String> {
-    let should_run = text(&item["wanted"], "value") == "running";
-    if item.get("actual").is_none_or(Value::is_null) {
-        return should_run.then(|| "starting: no runner has reported yet".to_owned());
-    }
-    let s = current_session(item)?;
+fn session_words(run: &Value, now: DateTime<Utc>) -> Option<String> {
+    let s = current_session(run)?;
     let for_ = secs(when(s, "since"), now)
         .map(|n| format!("for {}", span(n)))
         .unwrap_or_default();
@@ -321,31 +399,33 @@ fn session_words(item: &Value, now: DateTime<Utc>) -> Option<String> {
             "agent is waiting for {} {for_}",
             printable(&text(s, "waiting_for"))
         ),
-        "retrying" => format!(
-            "agent hit an error and is retrying ({} of {}){reason}",
-            s["retry"].as_i64().unwrap_or(0),
-            s["retries"].as_i64().unwrap_or(0)
-        ),
+        "retrying" => {
+            let count = s["retry"]
+                .as_i64()
+                .zip(s["retries"].as_i64())
+                .map(|(n, of)| format!(" ({n} of {of})"))
+                .unwrap_or_default();
+            format!("agent hit an error and is retrying{count}{reason}")
+        }
         "gave_up" => format!("agent gave up{reason}"),
         other => format!("agent: {}", printable(other)),
     })
 }
 
-/// What Matara has recorded as wrong with an item: it is held, its runner crashed, or its runner waits for
+/// What Matara has recorded as wrong with an item: it is blocked, its runner crashed, or its runner waits for
 /// something. Nothing is judged here from ages or thresholds.
-fn trouble_of(item: &Value, station: &str, root: bool, now: DateTime<Utc>) -> Vec<Trouble> {
+fn trouble_of(item: &Value, station: &str, now: DateTime<Utc>) -> Vec<Trouble> {
     let state = text(item, "state");
     if matches!(state.as_str(), "accepted" | "cancelled") {
         return vec![];
     }
     let mut out = Vec::new();
-    let mut record = |what, setup_output, retry_item_id| {
+    let mut record = |what, setup_output| {
         out.push(Trouble {
             item: shown(item, "title"),
             station: station.to_owned(),
             what,
             setup_output,
-            retry_item_id,
         });
     };
     let since = |v: &Value| {
@@ -353,73 +433,64 @@ fn trouble_of(item: &Value, station: &str, root: bool, now: DateTime<Utc>) -> Ve
             .map(|n| format!(", since {} ago", span(n)))
             .unwrap_or_default()
     };
-    let wanted = &item["wanted"];
-    let reason = wanted["reason"].as_str().unwrap_or_default();
-    let why = match reason {
-        "held_gave_up" => Some("its agent gave up"),
-        "held_crashes" => Some("its runner kept crashing"),
-        "held_image_incompatible" => Some("its Station image is incompatible"),
-        _ => None,
-    };
-    if let Some(why) = why {
-        let clears = if root {
-            "An explicit retry, amend, reject or cancel clears the hold; this CLI has `matara wo amend` (for a push back), `matara wo reject` (for a delivery) and `matara wo cancel`"
-        } else {
-            "An explicit retry, amend, reject or cancel by the Station that ordered it clears the hold; the Floor Manager does that, or the API"
-        };
-        let setup_output = item["setup_output"]
-            .as_str()
-            .filter(|tail| !tail.is_empty())
-            .map(str::to_owned);
-        let retry_item_id = (reason == "held_image_incompatible")
-            .then(|| shown(item, "id"))
-            .filter(|id| !id.is_empty());
-        record(
-            format!(
-                "held, nobody runs it: {why} ({}){}. {clears}.",
-                short(&shown(wanted, "detail"), 160),
-                since(wanted)
-            ),
-            setup_output,
-            retry_item_id,
-        );
-    }
-    if let Some(a) = item.get("actual").filter(|a| a.is_object()) {
-        let reason = shown(a, "reason");
-        let reason = if reason.is_empty() {
+    for blocker in open_blockers(item) {
+        let reason = text(blocker, "reason");
+        let detail = shown(blocker, "detail");
+        let detail = if detail.is_empty() {
             String::new()
         } else {
-            format!(": {}", short(&reason, 160))
+            format!(" ({})", short(&detail, 160))
         };
-        match text(a, "value").as_str() {
-            "crashed" => record(
-                format!(
-                    "its runner crashed ({} in a row){reason}{}",
-                    a["crashes"].as_i64().unwrap_or(0),
-                    since(a)
-                ),
-                None,
-                None,
-            ),
-            "waiting" => record(
-                format!(
-                    "its runner is waiting for {}{reason}{}",
-                    shown(a, "waiting_for"),
-                    since(a)
-                ),
-                None,
-                None,
-            ),
-            _ => {}
-        }
+        let age = secs(when(blocker, "raised_at"), now)
+            .map(|n| format!(", since {} ago", span(n)))
+            .unwrap_or_default();
+        let setup_output = item["setup_output"]
+            .as_str()
+            .filter(|tail| reason == "gave_up" && !tail.is_empty())
+            .map(str::to_owned);
+        record(
+            format!("blocked: {}{detail}{age}", blocker_why(&reason)),
+            setup_output,
+        );
     }
-    if item["not_responding"].is_object() {
+    let run = &item["run"];
+    let state = &run["state"];
+    let reason = shown(state, "reason");
+    let reason = if reason.is_empty() {
+        String::new()
+    } else {
+        format!(": {}", short(&reason, 160))
+    };
+    let value = if from_older_run(run) {
+        String::new()
+    } else {
+        text(state, "value")
+    };
+    match value.as_str() {
+        "crashed" if !blocked_for(item, "crashes") => record(
+            format!(
+                "its runner crashed ({} in a row){reason}{}",
+                state["crashes"].as_i64().unwrap_or(0),
+                since(state)
+            ),
+            None,
+        ),
+        "waiting" => record(
+            format!(
+                "its runner is waiting for {}{reason}{}",
+                shown(state, "waiting_for"),
+                since(state)
+            ),
+            None,
+        ),
+        _ => {}
+    }
+    if run["not_responding"].is_object() && !blocked_for(item, "not_responding") {
         record(
             format!(
                 "its runner is not responding{}",
-                since(&item["not_responding"])
+                since(&run["not_responding"])
             ),
-            None,
             None,
         );
     }
@@ -480,13 +551,7 @@ fn sentence(
             reason => format!("An Ask about {item} was closed: the item was {reason}."),
         },
         "blocker_raised" => {
-            let why = match text(d, "reason").as_str() {
-                "gave_up" => "its agent gave up".to_owned(),
-                "crashes" => "its runner kept crashing".to_owned(),
-                "not_responding" => "its runner stopped responding".to_owned(),
-                "image_incompatible" => "its Station image is incompatible".to_owned(),
-                _ => first("reason"),
-            };
+            let why = blocker_why(&text(d, "reason"));
             match first("detail") {
                 detail if detail.is_empty() => format!("{item} was blocked: {why}."),
                 detail => format!("{item} was blocked: {why} · {detail}"),
@@ -571,7 +636,8 @@ pub fn analyze(s: &Snapshot, now: DateTime<Utc>) -> Report {
     let id = text(wo, "id");
     let root = s.items.first().unwrap_or(&Value::Null);
     let state = text(wo, "state");
-    let only_item_held = s.items.len() == 1 && visible_hold(&state, root);
+    let blocked = wo["blocked"] == true;
+    let only_item_blocked = s.items.len() == 1 && visibly_blocked(&state, blocked);
     let budget = nano(wo, "budget_nano");
     let spent = nano(wo, "spent_nano");
     let name_of = |sid: &str| {
@@ -645,6 +711,7 @@ pub fn analyze(s: &Snapshot, now: DateTime<Utc>) -> Report {
 
     let mut trouble = Vec::new();
     let mut items = Vec::new();
+    let mut blocked_needs = Vec::new();
     for (n, i) in s.items.iter().enumerate() {
         let root = n == 0;
         let (mark, plain) = state_words(i, root);
@@ -652,14 +719,15 @@ pub fn analyze(s: &Snapshot, now: DateTime<Utc>) -> Report {
         let since_at = when(i, "state_changed_at");
         let final_ = matches!(st.as_str(), "accepted" | "cancelled");
         let station = name_of(&text(i, "station_id"));
-        let found = trouble_of(i, &station, root, now);
+        let found = trouble_of(i, &station, now);
         let has_trouble = !found.is_empty();
         trouble.extend(found);
+        blocked_needs.extend(blocked_need(i, &station));
         let attempt = i["attempt"].as_i64().unwrap_or(1);
-        let activity = if final_ || only_item_held {
+        let activity = if final_ || only_item_blocked {
             None
         } else if i["approval_waiting"] != true && matches!(st.as_str(), "in_handoff" | "in_work") {
-            session_words(i, now)
+            run_words(i, now)
         } else {
             None
         };
@@ -671,10 +739,10 @@ pub fn analyze(s: &Snapshot, now: DateTime<Utc>) -> Report {
             state: st.clone(),
             status: approval_wait_status(
                 &st,
-                if only_item_held { "held" } else { plain }.to_owned(),
+                if only_item_blocked { "blocked" } else { plain }.to_owned(),
                 i["approval_waiting"] == true,
             ),
-            mark: if only_item_held || has_trouble && !final_ {
+            mark: if only_item_blocked || has_trouble && !final_ {
                 "!".to_owned()
             } else {
                 mark.to_owned()
@@ -714,20 +782,13 @@ pub fn analyze(s: &Snapshot, now: DateTime<Utc>) -> Report {
             command: None,
         });
     }
-    if root["held_kind"].is_string() && !matches!(state.as_str(), "accepted" | "cancelled") {
-        needs.push(Need {
-            kind: "hold".to_owned(),
-            what: "The Work Order is on hold".to_owned(),
-            text: None,
-            command: Some(format!("matara wo cancel {id}")),
-        });
-    }
+    needs.append(&mut blocked_needs);
     let waiting_ask = s.asks.iter().any(|q| q["wait"].as_bool().unwrap_or(false));
     let approval_waiting = wo["approval_waiting"] == true;
     let status = match state.as_str() {
         "accepted" => "accepted: done".to_owned(),
         "cancelled" => "cancelled".to_owned(),
-        _ if only_item_held => "held".to_owned(),
+        _ if only_item_blocked => "blocked".to_owned(),
         _ if waiting_ask && !approval_waiting => "waiting for an answer".to_owned(),
         "in_handoff" => "the Floor is reading the request".to_owned(),
         "in_work" if !s.asks.is_empty() => "being worked on with an open Ask".to_owned(),
@@ -867,7 +928,7 @@ pub fn render(r: &Report) -> String {
 
     o.push_str("\nTrouble\n");
     if r.trouble.is_empty() {
-        o.push_str("  None recorded: nothing is held, crashed or waiting.\n");
+        o.push_str("  None recorded: nothing is blocked, crashed or waiting.\n");
     }
     for t in &r.trouble {
         let who = if t.station.is_empty() {
@@ -876,12 +937,6 @@ pub fn render(r: &Report) -> String {
             format!("{}, ", t.station)
         };
         o.push_str(&format!("  ! {who}“{}”: {}\n", short(&t.item, 40), t.what));
-        if let Some(id) = &t.retry_item_id {
-            let _ = writeln!(
-                o,
-                "    After fixing the image, run:\n    matara wo retry {id}"
-            );
-        }
         if let Some(tail) = &t.setup_output {
             o.push_str("    Setup output:\n");
             let _ = writeln!(o, "{}", indent_block(&printable(tail), "    "));
@@ -1001,7 +1056,7 @@ pub fn show(client: &Client, args: &ShowArgs, output: Output) -> Result<(), Stri
 fn list_words(state: &str) -> &'static str {
     match state {
         "in_handoff" => "starting",
-        "held" => "held",
+        "blocked" => "blocked",
         "in_work" => "working",
         "in_review" => "needs your review",
         "pushed_back" => "needs your reply",
@@ -1014,8 +1069,8 @@ fn list_words(state: &str) -> &'static str {
 
 fn list_state(order: &Value) -> Option<&str> {
     let state = order["state"].as_str()?;
-    if visible_hold(state, order) {
-        Some("held")
+    if visibly_blocked(state, order["blocked"] == true) {
+        Some("blocked")
     } else {
         Some(state)
     }
@@ -1113,34 +1168,126 @@ mod tests {
         assert_eq!(short("abcdefghij", 5), "abcd…");
     }
 
+    fn run_state(value: &str) -> Value {
+        json!({"value": value, "run": 1, "since": "2026-11-28T13:00:01Z", "crashes": 0,
+               "reason": null, "waiting_for": null})
+    }
+
+    fn session(status: &str) -> Value {
+        json!({"status": status, "run": 1, "turn": 2, "since": "2026-11-28T13:59:00Z",
+               "reason": null, "retry": null, "retries": null, "until": null, "waiting_for": null})
+    }
+
     fn item(state: &str) -> Value {
         json!({"id": "i1", "title": "Build it", "state": state, "attempt": 1, "own_spend_nano": "0",
                "station_id": "s1", "depth": 1,
                "state_changed_at": "2026-11-28T13:00:00Z", "created_at": "2026-11-28T12:00:00Z",
-               "wanted": {"value": "running", "reason": null, "detail": null, "since": "2026-11-28T13:00:00Z"},
-               "actual": {"value": "running", "since": "2026-11-28T13:00:01Z", "crashes": 0},
-               "session": {"status": "working", "turn": 2, "since": "2026-11-28T13:59:00Z"}})
+               "blockers": [], "setup_output": null,
+               "run": {"number": 1, "state": run_state("running"), "session": session("working"),
+                       "heard": {"at": "2026-11-28T13:59:00Z", "run": 1}, "not_responding": null,
+                       "silences": 0, "parked_since": null}})
+    }
+
+    fn blocker(reason: &str, raised_at: &str) -> Value {
+        json!({"id": "blk_01jd0000000000000000000000", "item_id": "i1", "reason": reason,
+               "detail": "setup failed", "raised_by": "runtime", "raised_at": raised_at,
+               "cleared_at": null})
+    }
+
+    fn waiting() -> Value {
+        let mut state = run_state("waiting");
+        state["waiting_for"] = json!("image");
+        state["reason"] = json!("pull failed");
+        state["since"] = json!("2026-11-28T13:50:00Z");
+        state
     }
 
     #[test]
     fn a_healthy_item_has_no_trouble() {
-        assert!(trouble_of(&item("in_work"), "builder", false, now()).is_empty());
+        assert!(trouble_of(&item("in_work"), "builder", now()).is_empty());
     }
 
     #[test]
-    fn finds_what_is_wrong() {
+    fn lists_open_blockers_oldest_first() {
         let mut i = item("in_work");
-        i["wanted"] = json!({"value": "idle", "reason": "held_crashes", "detail": "crashed 3 times in a row: image missing", "since": "2026-11-28T13:00:00Z"});
-        i["actual"] = json!({"value": "waiting", "waiting_for": "image", "reason": "pull failed", "since": "2026-11-28T13:50:00Z", "crashes": 0});
-        let t = trouble_of(&i, "builder", false, now());
-        assert!(
-            t[0].what.starts_with("held, nobody runs it") && t[0].what.contains("image missing"),
-            "{t:?}"
+        let mut cleared = blocker("not_responding", "2026-11-28T11:00:00Z");
+        cleared["cleared_at"] = json!("2026-11-28T11:30:00Z");
+        i["blockers"] = json!([
+            blocker("gave_up", "2026-11-28T13:00:00Z"),
+            blocker("crashes", "2026-11-28T12:00:00Z"),
+            cleared
+        ]);
+        i["setup_output"] = json!("boom");
+        let t = trouble_of(&i, "builder", now());
+        assert_eq!(t.len(), 2, "{t:?}");
+        assert_eq!(
+            t[0].what,
+            "blocked: its runner kept crashing (setup failed), since 2 h 00 min ago"
         );
+        assert!(t[0].setup_output.is_none());
+        assert!(t[1].what.starts_with("blocked: its agent gave up"), "{t:?}");
+        assert_eq!(t[1].setup_output.as_deref(), Some("boom"));
+
+        let need = blocked_need(&i, "builder").unwrap();
+        assert_eq!(
+            need.what,
+            "builder, “Build it” is blocked: its runner kept crashing, and its agent gave up"
+        );
+        assert_eq!(need.command.as_deref(), Some("matara wo retry i1"));
+    }
+
+    #[test]
+    fn says_each_cause_once() {
+        let raised = "2026-11-28T13:00:00Z";
+        let mut i = item("in_work");
+        i["run"]["state"] = run_state("crashed");
+        i["blockers"] = json!([blocker("crashes", raised)]);
+        assert_eq!(trouble_of(&i, "builder", now()).len(), 1);
 
         let mut i = item("in_work");
-        i["actual"] = json!({"value": "waiting", "waiting_for": "image", "reason": "pull failed", "since": "2026-11-28T13:50:00Z", "crashes": 0});
-        let t = trouble_of(&i, "builder", false, now());
+        i["run"]["not_responding"] =
+            json!({"run": 1, "since": raised, "heard_at": "2026-11-28T13:00:00Z"});
+        i["blockers"] = json!([blocker("not_responding", raised)]);
+        assert_eq!(trouble_of(&i, "builder", now()).len(), 1);
+
+        let mut i = item("in_work");
+        i["run"]["session"] = session("gave_up");
+        assert_eq!(run_words(&i, now()).as_deref(), Some("agent gave up"));
+        i["blockers"] = json!([blocker("gave_up", raised)]);
+        assert_eq!(run_words(&i, now()), None);
+    }
+
+    #[test]
+    fn ignores_what_an_older_run_reported() {
+        for state in [run_state("crashed"), waiting()] {
+            let mut i = item("in_work");
+            i["run"]["number"] = json!(2);
+            i["run"]["state"] = state;
+            assert!(trouble_of(&i, "builder", now()).is_empty());
+        }
+    }
+
+    #[test]
+    fn counts_retries_only_when_reported() {
+        let mut i = item("in_work");
+        i["run"]["session"] = session("retrying");
+        assert_eq!(
+            run_words(&i, now()).as_deref(),
+            Some("agent hit an error and is retrying")
+        );
+        i["run"]["session"]["retry"] = json!(1);
+        i["run"]["session"]["retries"] = json!(3);
+        assert_eq!(
+            run_words(&i, now()).as_deref(),
+            Some("agent hit an error and is retrying (1 of 3)")
+        );
+    }
+
+    #[test]
+    fn finds_what_is_wrong_with_a_run() {
+        let mut i = item("in_work");
+        i["run"]["state"] = waiting();
+        let t = trouble_of(&i, "builder", now());
         assert_eq!(t.len(), 1);
         assert!(
             t[0].what
@@ -1149,11 +1296,19 @@ mod tests {
         );
 
         let mut i = item("in_work");
-        i["session"]["since"] = json!("2026-11-28T13:00:00Z");
-        let t = trouble_of(&i, "builder", false, now());
+        i["run"]["not_responding"] =
+            json!({"run": 1, "since": "2026-11-28T13:55:00Z", "heard_at": null});
+        let t = trouble_of(&i, "builder", now());
+        assert_eq!(t[0].what, "its runner is not responding, since 5 min ago");
+
+        let mut i = item("in_work");
+        i["run"]["session"]["since"] = json!("2026-11-28T13:00:00Z");
+        let t = trouble_of(&i, "builder", now());
         assert!(t.is_empty(), "a long quiet turn is not trouble: {t:?}");
 
-        assert!(trouble_of(&item("accepted"), "builder", false, now()).is_empty());
+        let mut i = item("accepted");
+        i["blockers"] = json!([blocker("gave_up", "2026-11-28T13:00:00Z")]);
+        assert!(trouble_of(&i, "builder", now()).is_empty());
     }
 
     fn said(kind: &str, detail: Value) -> String {
@@ -1246,8 +1401,37 @@ mod tests {
     }
 
     #[test]
-    fn describes_the_agent() {
-        let s = session_words(&item("in_work"), now()).unwrap();
-        assert_eq!(s, "agent is working, turn 2, for 1 min so far");
+    fn describes_the_run() {
+        let words = |i: &Value| run_words(i, now());
+        assert_eq!(
+            words(&item("in_work")).as_deref(),
+            Some("agent is working, turn 2, for 1 min so far")
+        );
+
+        for value in ["suspended", "stopped"] {
+            let mut i = item("in_work");
+            i["run"]["state"]["value"] = json!(value);
+            assert_eq!(words(&i), Some(format!("its runner is {value} for 59 min")));
+        }
+
+        let unreported = json!({"number": 1, "state": null, "session": null, "heard": null,
+                                "not_responding": null, "silences": 0, "parked_since": null});
+        for run in [json!(null), unreported] {
+            let mut i = item("in_work");
+            i["run"] = run;
+            assert_eq!(
+                words(&i).as_deref(),
+                Some("starting: no runner has reported yet")
+            );
+            i["blockers"] = json!([blocker("gave_up", "2026-11-28T13:00:00Z")]);
+            assert_eq!(words(&i), None);
+        }
+
+        let mut i = item("in_work");
+        i["run"]["number"] = json!(2);
+        assert_eq!(
+            words(&i).as_deref(),
+            Some("starting: the new run has not reported yet")
+        );
     }
 }

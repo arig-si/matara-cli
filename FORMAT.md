@@ -58,7 +58,7 @@ runtime:
 
 The runtime reuses a locally available image and pulls it when missing. If you publish new content under an existing tag, refresh that tag in the runtime's Docker daemon or use a new tag in a Revision.
 
-Before starting a Station, the runtime checks the image platform, shell, Git, the libraries needed to start the private Node runtime, and temporary-file access. A confirmed image incompatibility, including a confirmed failure to execute the Runner, holds the Work Item immediately with a specific reason in `matara wo show` and `matara wo show --watch`. Correct the image and explicitly retry to run the checks again. Pull failures, missing or damaged payloads, mount failures, probe timeouts, and other Docker errors follow the runtime's normal infrastructure retry or backoff.
+Before starting a Station, the runtime checks the image platform, shell, Git, the libraries needed to start the private Node runtime, and temporary-file access. A confirmed image incompatibility, including a confirmed failure to execute the Runner, blocks the Work Item immediately with a specific reason in `matara wo show` and `matara wo show --watch`. Correct the image and explicitly retry to run the checks again. Pull failures, missing or damaged payloads, mount failures, probe timeouts, and other Docker errors follow the runtime's normal infrastructure retry or backoff.
 
 ## Groups and Stations
 

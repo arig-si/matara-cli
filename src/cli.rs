@@ -270,7 +270,7 @@ pub enum WorkOrderCommand {
     Answer(AnswerArgs),
     /// Answer an ApprovalRequest with one of its offered actions and exit
     AnswerApproval(AnswerApprovalArgs),
-    /// Retry a held Work Item
+    /// Retry a blocked Work Item
     Retry(RetryArgs),
     /// Add budget to a Work Order or Work Item
     Budget(BudgetArgs),
@@ -293,7 +293,7 @@ pub enum WorkOrderCommand {
 const SHOW_HELP: &str = "\
 Reads Matara and tells, in plain words: the state and what to run next, the spend of the budget, the commitment
 the Floor made, each item of the plan with its Station, state, time and spend (and what its agent last reported
-while it works), what waits on you (open Asks, ApprovalRequests, a delivery to review, a push back), trouble (held, crashed,
+while it works), what waits on you (open Asks, ApprovalRequests, a delivery to review, a push back, blocked items), trouble (blocked, crashed,
 waiting for infrastructure, quiet agents) and the latest events. Text is the default; -o json gives the same as data.
 --watch draws it again every two seconds, until the Work Order ends or needs you.
 
