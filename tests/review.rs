@@ -135,11 +135,11 @@ fn downloads_and_clones_a_returned_bundle_for_the_selected_round() {
                 ok(json!({"root_item_id":"root","floor_id":"floor","state":"in_review"}))
             }
             "/rest/v1/orders/order/history?kind=returned&limit=100" => ok(json!([
-                {"work_item_id":"root","attempt":1,"detail":{"result":"First delivery.","attachments":[
+                {"work_item_id":"root","attempt":1,"result":"First delivery.","detail":{"attachments":[
                     {"label":"app.bundle","file":{"sha256":digest}}, {"label":"docs","url":"https://example.com/"}
                 ]}},
-                {"work_item_id":"root","attempt":2,"detail":{"result":"Second delivery."}},
-                {"work_item_id":"child","attempt":1,"detail":{"result":"Ignore child delivery."}}
+                {"work_item_id":"root","attempt":2,"result":"Second delivery.","detail":{}},
+                {"work_item_id":"child","attempt":1,"result":"Ignore child delivery.","detail":{}}
             ])),
             path if path == format!("/rest/v1/floors/floor/files/{digest}") => {
                 (StatusCode::OK, bundle.clone().into())

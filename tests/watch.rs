@@ -135,8 +135,8 @@ fn shows_the_root_push_back_and_stops() {
                 StatusCode::OK,
                 json!({
                     "data":[
-                        {"work_item_id":"root","detail":{"round":2,"rounds":5,"reasons":"Which port?\nWhat platform?"}},
-                        {"work_item_id":"child","detail":{"reasons":"A different issue"}}
+                        {"work_item_id":"root","reasons":"Which port?\nWhat platform?","detail":{"round":2,"rounds":5}},
+                        {"work_item_id":"child","reasons":"A different issue","detail":{}}
                     ],
                     "next_after": null
                 }),
