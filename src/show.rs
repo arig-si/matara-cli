@@ -545,7 +545,7 @@ fn sentence(
         "paused" => format!("{item} was paused: the budget ran out."),
         "resumed" => format!("{item} was resumed."),
         "cancelled" => format!("{actor} cancelled {item}."),
-        "ask_asked" => format!("{actor} made an Ask about {item}: {}", said("text")),
+        "ask_asked" => format!("{actor} made an Ask about {item}: {}", said("ask_text")),
         "ask_answered" => format!("{actor} answered an Ask: {}", said("answer")),
         "ask_closed" => match first("reason") {
             reason if reason.is_empty() => format!("An Ask about {item} was closed."),

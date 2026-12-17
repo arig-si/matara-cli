@@ -329,7 +329,7 @@ fn watches_the_tree_until_an_ask_is_addressed_to_the_caller() {
                 {"kind":"ask_answered","work_item_id":"root","at":"2026-11-29T12:05:00Z",
                  "actor":{"name":"owner@example.com"},"answer":"Configured port 42.","detail":{"ask_id":"earlier"}},
                 {"kind":"ask_asked","work_item_id":"root","at":"2026-11-29T12:04:00Z",
-                 "actor":{"name":"Planner"},"text":"Use port 42.","detail":{"ask_id":"earlier"}},
+                 "actor":{"name":"Planner"},"ask_text":"Use port 42.","detail":{"ask_id":"earlier"}},
                 {"kind":"approval_request_closed","work_item_id":"child","at":"2026-11-29T12:03:00Z",
                  "actor":{"name":"build"},"detail":{"tool_name":"write_file","close_reason":"callback_lost"}},
                 {"kind":"approval_request_answered","work_item_id":"child","at":"2026-11-29T12:02:00Z",
