@@ -261,7 +261,7 @@ pub fn download(
     }
 
     let floor = text(&wo, "floor_id");
-    let message = text(&ev["detail"], "result");
+    let message = text(ev, "result");
     if !message.is_empty() {
         eprintln!("The delivery of round {n} says:\n{}\n", printable(&message));
     }
@@ -380,7 +380,7 @@ pub fn act(
             {
                 eprintln!("Push back   {number} of {total}");
             }
-            eprintln!("The Floor   {}", printable(&text(detail, "reasons")));
+            eprintln!("The Floor   {}", printable(&text(event, "reasons")));
         }
     }
     eprintln!(

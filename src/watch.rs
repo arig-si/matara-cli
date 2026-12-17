@@ -124,9 +124,10 @@ fn fetch(
     };
     let pushed_back = if state == "pushed_back" {
         let events = root_events(client, id, root, "pushed_back")?;
-        let detail = events.last().map(|e| &e["detail"]).unwrap_or(&Value::Null);
+        let event = events.last().unwrap_or(&Value::Null);
+        let detail = &event["detail"];
         Some(PushedBack {
-            reasons: printable(text(detail, "reasons")),
+            reasons: printable(text(event, "reasons")),
             round: detail["round"]
                 .as_i64()
                 .or_else(|| item["push_back_count"].as_i64()),

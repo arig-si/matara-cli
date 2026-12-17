@@ -516,6 +516,7 @@ fn sentence(
         .unwrap_or_else(|| "an item".to_owned());
     let d = &e["detail"];
     let first = |k: &str| short(&printable(&text(d, k)), 110);
+    let said = |k: &str| short(&printable(&text(e, k)), 110);
     let target = stations
         .get(&text(e, "target_station_id"))
         .cloned()
@@ -536,16 +537,16 @@ fn sentence(
         "created" if !target.is_empty() => format!("{actor} handed {item} to {target}."),
         "created" => format!("{actor} created {item}."),
         "committed" => format!("{actor} took on {item}."),
-        "pushed_back" => format!("{actor} pushed back {item}: {}", first("reasons")),
+        "pushed_back" => format!("{actor} pushed back {item}: {}", said("reasons")),
         "amended" => format!("{actor} answered the push back on {item}."),
         "returned" => format!("{actor} returned {item}."),
         "accepted" => format!("{actor} accepted {item}."),
-        "rejected" => format!("{actor} sent {item} back: {}", first("reason")),
+        "rejected" => format!("{actor} sent {item} back: {}", said("reason")),
         "paused" => format!("{item} was paused: the budget ran out."),
         "resumed" => format!("{item} was resumed."),
         "cancelled" => format!("{actor} cancelled {item}."),
-        "ask_asked" => format!("{actor} made an Ask about {item}: {}", first("text")),
-        "ask_answered" => format!("{actor} answered an Ask: {}", first("answer")),
+        "ask_asked" => format!("{actor} made an Ask about {item}: {}", said("text")),
+        "ask_answered" => format!("{actor} answered an Ask: {}", said("answer")),
         "ask_closed" => match first("reason") {
             reason if reason.is_empty() => format!("An Ask about {item} was closed."),
             reason => format!("An Ask about {item} was closed: the item was {reason}."),
@@ -557,7 +558,7 @@ fn sentence(
                 detail => format!("{item} was blocked: {why} · {detail}"),
             }
         }
-        "blocker_cleared" => match first("reason") {
+        "blocker_cleared" => match said("reason") {
             reason if reason.is_empty() => format!("{actor} cleared the Blocker on {item}."),
             reason => format!("{actor} cleared the Blocker on {item}: {reason}"),
         },
@@ -689,7 +690,8 @@ pub fn analyze(s: &Snapshot, now: DateTime<Utc>) -> Report {
             )),
         }),
         "pushed_back" => {
-            let d = s.pushed_back.as_ref().map(|e| &e["detail"]);
+            let event = s.pushed_back.as_ref();
+            let d = event.map(|e| &e["detail"]);
             let round = d
                 .and_then(|d| d["round"].as_i64())
                 .or(root["push_back_count"].as_i64());
@@ -702,7 +704,7 @@ pub fn analyze(s: &Snapshot, now: DateTime<Utc>) -> Report {
                         _ => String::new(),
                     }
                 ),
-                text: d.map(|d| printable(&text(d, "reasons"))),
+                text: event.map(|e| printable(&text(e, "reasons"))),
                 command: Some(format!("matara wo amend {id} --reply-file FILE")),
             });
         }
@@ -1312,8 +1314,12 @@ mod tests {
     }
 
     fn said(kind: &str, detail: Value) -> String {
-        let event =
-            json!({"kind": kind, "work_item_id": "i1", "actor": {"name": "Ada"}, "detail": detail});
+        sentence_of(json!({"kind": kind, "detail": detail}))
+    }
+
+    fn sentence_of(mut event: Value) -> String {
+        event["work_item_id"] = json!("i1");
+        event["actor"] = json!({"name": "Ada"});
         sentence(
             &event,
             &HashMap::from([("i1".to_owned(), "Build it".to_owned())]),
@@ -1372,7 +1378,7 @@ mod tests {
             "Ada cleared the Blocker on “Build it”."
         );
         assert_eq!(
-            said("blocker_cleared", json!({"reason": "Fixed the image."})),
+            sentence_of(json!({"kind": "blocker_cleared", "reason": "Fixed the image."})),
             "Ada cleared the Blocker on “Build it”: Fixed the image."
         );
     }
