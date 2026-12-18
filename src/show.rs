@@ -20,7 +20,7 @@ use crate::{
     create::{self, Sourced},
     money,
     term::printable,
-    work_order::{ApprovalRequest, open_asks, order, root_events, waiting_approvals},
+    work_order::{ApprovalRequest, open_asks, order},
 };
 
 /// How often `--watch` reads the Work Order again.
@@ -53,33 +53,6 @@ pub(crate) fn open_blockers(item: &Value) -> Vec<&Value> {
         .collect();
     open.sort_by_key(|b| when(b, "raised_at"));
     open
-}
-
-fn blocked_need(item: &Value, station: &str) -> Option<Need> {
-    if matches!(text(item, "state").as_str(), "accepted" | "cancelled") {
-        return None;
-    }
-    let reasons: Vec<_> = open_blockers(item)
-        .iter()
-        .map(|b| text(b, "reason"))
-        .collect();
-    if reasons.is_empty() {
-        return None;
-    }
-    let why: Vec<_> = reasons.iter().map(|r| blocker_why(r)).collect();
-    Some(Need {
-        kind: "blocker".to_owned(),
-        what: format!(
-            "{station}, “{}” is blocked: {}",
-            short(&shown(item, "title"), 40),
-            why.join(", and ")
-        ),
-        text: reasons
-            .iter()
-            .any(|r| r == "image_incompatible")
-            .then(|| "Fix the image before retrying.".to_owned()),
-        command: Some(format!("matara wo retry {}", shown(item, "id"))),
-    })
 }
 
 pub(crate) fn blocker_why(reason: &str) -> String {
@@ -121,11 +94,8 @@ pub struct Snapshot {
     pub items: Vec<Value>,
     pub fixed: Fixed,
     pub asks: Vec<Value>,
-    pub asks_for_caller: Vec<Value>,
-    pub approvals: Vec<ApprovalRequest>,
     /// The latest events that matter, newest first.
     pub events: Vec<Value>,
-    pub pushed_back: Option<Value>,
 }
 
 /// Reads the Work Order, tree, Asks and recent History. Revision metadata is fetched once.
@@ -138,24 +108,14 @@ pub fn fetch(client: &Client, id: &str, fixed: &mut Option<Fixed>) -> Result<Sna
         .get_or_insert_with(|| revision_metadata(client, &wo))
         .clone();
     let asks = open_asks(client, id, false)?;
-    let asks_for_caller = open_asks(client, id, true)?;
-    let approvals = waiting_approvals(client, id)?;
     let response = client.get(&format!("{path}/history?order=desc&limit={RECENT_READ}"))?;
     let events = response["data"].as_array().cloned().unwrap_or_default();
-    let pushed_back = if wo["state"] == "pushed_back" {
-        root_events(client, id, &root, "pushed_back")?.pop()
-    } else {
-        None
-    };
     Ok(Snapshot {
         wo,
         items,
         fixed,
         asks,
-        asks_for_caller,
-        approvals,
         events,
-        pushed_back,
     })
 }
 
@@ -232,10 +192,9 @@ pub struct Report {
     pub revision: Option<i64>,
     pub commitment: Option<String>,
     pub items: Vec<Line>,
-    pub needs_you: Vec<Need>,
     pub trouble: Vec<Trouble>,
     pub recent: Vec<Recent>,
-    /// True when the Work Order has ended or waits for the user: `--watch` stops.
+    /// True when the Work Order has ended: `--watch` stops.
     pub settled: bool,
 }
 
@@ -256,14 +215,6 @@ pub struct Line {
     pub sent_back: i64,
     pub pushed_back: i64,
     pub activity: Option<String>,
-}
-
-#[derive(Debug, Serialize)]
-pub struct Need {
-    pub kind: String,
-    pub what: String,
-    pub text: Option<String>,
-    pub command: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -319,7 +270,7 @@ fn times(n: i64) -> String {
 fn state_words(item: &Value, root: bool) -> (&'static str, &'static str) {
     match (text(item, "state").as_str(), root) {
         ("in_handoff", _) => ("○", "reading the request"),
-        ("pushed_back", true) => ("↩", "pushed back, needs your reply"),
+        ("pushed_back", true) => ("↩", "pushed back, waiting for a reply"),
         ("pushed_back", false) => ("↩", "pushed back, waiting for a reply"),
         ("in_work", _) => ("●", "working"),
         ("in_review", true) => ("◆", "returned for your review"),
@@ -654,66 +605,8 @@ pub fn analyze(s: &Snapshot, now: DateTime<Utc>) -> Report {
         .map(|i| (text(i, "id"), shown(i, "title")))
         .collect();
 
-    let mut needs = Vec::new();
-    for q in &s.asks_for_caller {
-        let station = name_of(&text(q, "asking_station_id"));
-        let waits = if q["wait"].as_bool().unwrap_or_default() {
-            " and waits for the answer"
-        } else {
-            ""
-        };
-        needs.push(Need {
-            kind: "ask".to_owned(),
-            what: format!("{station} asks{waits}"),
-            text: Some(shown(q, "text")),
-            command: Some(format!("matara wo resume {id}")),
-        });
-    }
-    for approval in &s.approvals {
-        needs.push(Need {
-            kind: "approval_request".to_owned(),
-            what: approval_heading(approval),
-            text: Some(approval_details(approval)),
-            command: Some(format!(
-                "matara wo answer-approval {} ACTION",
-                printable(&approval.id)
-            )),
-        });
-    }
-    match state.as_str() {
-        "in_review" => needs.push(Need {
-            kind: "review".to_owned(),
-            what: "The Floor returned the Work Order for your review".to_owned(),
-            text: Some(short(&shown(root, "result"), 400)).filter(|t| !t.is_empty()),
-            command: Some(format!(
-                "matara wo download {id}, then matara wo accept {id} or matara wo reject {id} --reason-file FILE"
-            )),
-        }),
-        "pushed_back" => {
-            let event = s.pushed_back.as_ref();
-            let d = event.map(|e| &e["detail"]);
-            let round = d
-                .and_then(|d| d["round"].as_i64())
-                .or(root["push_back_count"].as_i64());
-            needs.push(Need {
-                kind: "push_back".to_owned(),
-                what: format!(
-                    "The Floor pushed the request back{}",
-                    match (round, d.and_then(|d| d["rounds"].as_i64())) {
-                        (Some(r), Some(n)) => format!(" (push back {r} of {n})"),
-                        _ => String::new(),
-                    }
-                ),
-                text: event.map(|e| printable(&text(e, "reasons"))),
-                command: Some(format!("matara wo amend {id} --reply-file FILE")),
-            });
-        }
-        _ => {}
-    }
-
     let mut trouble = Vec::new();
     let mut items = Vec::new();
-    let mut blocked_needs = Vec::new();
     for (n, i) in s.items.iter().enumerate() {
         let root = n == 0;
         let (mark, plain) = state_words(i, root);
@@ -724,7 +617,6 @@ pub fn analyze(s: &Snapshot, now: DateTime<Utc>) -> Report {
         let found = trouble_of(i, &station, now);
         let has_trouble = !found.is_empty();
         trouble.extend(found);
-        blocked_needs.extend(blocked_need(i, &station));
         let attempt = i["attempt"].as_i64().unwrap_or(1);
         let activity = if final_ || only_item_blocked {
             None
@@ -776,15 +668,6 @@ pub fn analyze(s: &Snapshot, now: DateTime<Utc>) -> Report {
         })
         .collect();
 
-    if state == "paused" {
-        needs.push(Need {
-            kind: "budget".to_owned(),
-            what: "The Work Order is paused because its budget ran out".to_owned(),
-            text: None,
-            command: None,
-        });
-    }
-    needs.append(&mut blocked_needs);
     let waiting_ask = s.asks.iter().any(|q| q["wait"].as_bool().unwrap_or(false));
     let approval_waiting = wo["approval_waiting"] == true;
     let status = match state.as_str() {
@@ -796,7 +679,7 @@ pub fn analyze(s: &Snapshot, now: DateTime<Utc>) -> Report {
         "in_work" if !s.asks.is_empty() => "being worked on with an open Ask".to_owned(),
         "in_work" => "being worked on".to_owned(),
         "in_review" => "returned for your review".to_owned(),
-        "pushed_back" => "pushed back, needs your reply".to_owned(),
+        "pushed_back" => "pushed back, waiting for a reply".to_owned(),
         "paused" => "paused: the budget ran out".to_owned(),
         other => printable(other),
     };
@@ -805,7 +688,7 @@ pub fn analyze(s: &Snapshot, now: DateTime<Utc>) -> Report {
     Report {
         id,
         title: shown(wo, "title"),
-        settled: matches!(state.as_str(), "accepted" | "cancelled") || !needs.is_empty(),
+        settled: matches!(state.as_str(), "accepted" | "cancelled"),
         state,
         status,
         submitted_at: submitted.map(|t| t.to_rfc3339()),
@@ -821,7 +704,6 @@ pub fn analyze(s: &Snapshot, now: DateTime<Utc>) -> Report {
         revision: s.fixed.revision,
         commitment: Some(shown(root, "commitment")).filter(|c| !c.is_empty()),
         items,
-        needs_you: needs,
         trouble,
         recent,
     }
@@ -911,20 +793,6 @@ pub fn render(r: &Report) -> String {
         ));
         if let Some(a) = &i.activity {
             o.push_str(&format!("  {pad}    {a}\n"));
-        }
-    }
-
-    o.push_str("\nNeeds you\n");
-    if r.needs_you.is_empty() {
-        o.push_str("  Nothing; the Floor is not waiting for you.\n");
-    }
-    for n in &r.needs_you {
-        o.push_str(&format!("  {}\n", n.what));
-        if let Some(t) = &n.text {
-            o.push_str(&format!("{}\n", indent_block(t, "    ")));
-        }
-        if let Some(c) = &n.command {
-            o.push_str(&format!("    Run: {c}\n"));
         }
     }
 
@@ -1039,7 +907,7 @@ pub fn show(client: &Client, args: &ShowArgs, output: Output) -> Result<(), Stri
                     emit(&format!(
                         "\n{}\n",
                         if report.settled {
-                            "Stopped watching: the Work Order ended or is waiting for you."
+                            "Stopped watching: the Work Order ended."
                         } else {
                             "Watching; Ctrl-C stops. Redrawn every 2 seconds."
                         }
@@ -1060,8 +928,8 @@ fn list_words(state: &str) -> &'static str {
         "in_handoff" => "starting",
         "blocked" => "blocked",
         "in_work" => "working",
-        "in_review" => "needs your review",
-        "pushed_back" => "needs your reply",
+        "in_review" => "in review",
+        "pushed_back" => "pushed back",
         "paused" => "paused",
         "accepted" => "done",
         "cancelled" => "cancelled",
@@ -1229,13 +1097,6 @@ mod tests {
         assert!(t[0].setup_output.is_none());
         assert!(t[1].what.starts_with("blocked: its agent gave up"), "{t:?}");
         assert_eq!(t[1].setup_output.as_deref(), Some("boom"));
-
-        let need = blocked_need(&i, "builder").unwrap();
-        assert_eq!(
-            need.what,
-            "builder, “Build it” is blocked: its runner kept crashing, and its agent gave up"
-        );
-        assert_eq!(need.command.as_deref(), Some("matara wo retry i1"));
     }
 
     #[test]
