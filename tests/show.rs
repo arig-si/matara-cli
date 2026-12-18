@@ -5,10 +5,6 @@ mod fixture {
 use axum::http::StatusCode;
 use fixture::{json_response, matara, ok, server};
 use serde_json::{Value, json};
-use std::sync::{
-    Arc,
-    atomic::{AtomicUsize, Ordering},
-};
 
 fn blocker(item_id: &str, reason: &str, detail: &str) -> Value {
     json!({"id": "blk_01jd0000000000000000000000", "item_id": item_id, "reason": reason,
@@ -88,28 +84,12 @@ fn shows_a_setup_failure_as_blocked_with_its_exact_authorized_tail() {
         "{text}"
     );
     assert!(!text.contains("starting"), "{text}");
-    assert!(
-        text.contains(
-            "  build, “Prepare tools” is blocked: its agent gave up\n    Run: matara wo retry root\n"
-        ),
-        "{text}"
-    );
-    assert_eq!(text.matches("matara wo retry").count(), 1, "{text}");
-    let watch = run(&["show", "blocked", "--watch", "-o", "text"]);
-    assert!(watch.contains(&text), "{watch}");
-    assert!(watch.contains("Stopped watching:"), "{watch}");
-
-    for args in [
-        ["show", "blocked", "-o", "json"].as_slice(),
-        &["show", "blocked", "--watch", "-o", "json"],
-    ] {
-        let report: Value = serde_json::from_str(&run(args)).unwrap();
-        assert_eq!(report["state"], "in_handoff");
-        assert_eq!(report["status"], "blocked");
-        assert_eq!(report["items"][0]["status"], "blocked");
-        assert_eq!(report["trouble"][0]["setup_output"], TAIL);
-        assert_eq!(report["settled"], true);
-    }
+    let report: Value = serde_json::from_str(&run(&["show", "blocked", "-o", "json"])).unwrap();
+    assert_eq!(report["state"], "in_handoff");
+    assert_eq!(report["status"], "blocked");
+    assert_eq!(report["items"][0]["status"], "blocked");
+    assert_eq!(report["trouble"][0]["setup_output"], TAIL);
+    assert_eq!(report["settled"], false);
 
     let private: Value = serde_json::from_str(&run(&["show", "private", "-o", "json"])).unwrap();
     assert_eq!(private["status"], "blocked");
@@ -136,7 +116,7 @@ fn shows_a_setup_failure_as_blocked_with_its_exact_authorized_tail() {
 }
 
 #[test]
-fn shows_image_rejection_reasons_and_item_retry_commands_in_show_and_watch() {
+fn shows_image_rejection_reasons_of_each_item() {
     const REASON: &str = "The Station image cannot execute /bin/sh.";
     const CHILD_REASON: &str = "The Station image does not have Git.";
     let url = server(|method, uri, _| {
@@ -171,11 +151,10 @@ fn shows_image_rejection_reasons_and_item_retry_commands_in_show_and_watch() {
         }
     });
 
-    for args in [
-        ["show", "order", "-o", "text"].as_slice(),
-        &["show", "order", "--watch", "-o", "text"],
-    ] {
-        let output = matara(&url, args).output().unwrap();
+    {
+        let output = matara(&url, &["show", "order", "-o", "text"])
+            .output()
+            .unwrap();
         assert!(
             output.status.success(),
             "{}",
@@ -193,12 +172,6 @@ fn shows_image_rejection_reasons_and_item_retry_commands_in_show_and_watch() {
             )),
             "{text}"
         );
-        let commands: Vec<_> = text
-            .lines()
-            .map(str::trim)
-            .filter_map(|line| line.strip_prefix("Run: "))
-            .collect();
-        assert_eq!(commands, ["matara wo retry root", "matara wo retry child"]);
     }
 
     let output = matara(&url, &["show", "order", "-o", "json"])
@@ -215,79 +188,11 @@ fn shows_image_rejection_reasons_and_item_retry_commands_in_show_and_watch() {
         )),
         "{what}"
     );
-    assert_eq!(
-        report["needs_you"][1],
-        json!({
-            "kind": "blocker",
-            "what": "build, “Build with custom tools” is blocked: its Station image is incompatible",
-            "text": "Fix the image before retrying.",
-            "command": "matara wo retry child"
-        })
-    );
 }
 
 #[test]
-fn stops_at_a_blocked_child_and_drops_what_an_older_run_reported() {
+fn shows_the_tree_and_the_latest_events() {
     let url = server(|method, uri, _| {
-        assert_eq!(method, "GET");
-        match uri {
-            "/rest/v1/orders/order" => ok(json!({
-                "id": "order", "root_item_id": "root", "title": "Example", "state": "in_work",
-                "floor_id": "floor", "revision_id": "rev", "blocked": false
-            })),
-            "/rest/v1/orders/order/items?limit=100" => ok(json!([
-                {"id": "root", "station_id": "build", "title": "Example", "state": "in_work",
-                    "blockers": [], "run": run(2, "crashed", Some("exit 1"), 1)},
-                {"id": "child", "parent_id": "root", "station_id": "build",
-                    "title": "Implement it", "state": "in_work",
-                    "blockers": [blocker("child", "crashes", "crashed 3 times"),
-                        blocker("child", "gave_up", "stuck")],
-                    "run": run(1, "crashed", Some("exit 1"), 3)}
-            ])),
-            "/rest/v1/revisions/rev/stations?limit=100" => {
-                ok(json!([{"id": "build", "name": "build"}]))
-            }
-            _ if uri.contains("/floors?")
-                || uri.contains("/revisions?")
-                || uri.contains("/asks?")
-                || uri.contains("/approval-requests?")
-                || uri.contains("/history?") =>
-            {
-                ok(json!([]))
-            }
-            _ => panic!("unexpected {uri}"),
-        }
-    });
-    let output = matara(&url, &["show", "order", "--watch", "-o", "json"])
-        .output()
-        .unwrap();
-    assert!(output.status.success(), "{output:?}");
-    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert_eq!(report["settled"], true);
-    assert_eq!(
-        report["needs_you"],
-        json!([{
-            "kind": "blocker",
-            "what": "build, “Implement it” is blocked: its runner kept crashing, and its agent gave up",
-            "text": null,
-            "command": "matara wo retry child"
-        }])
-    );
-    let trouble = report["trouble"].as_array().unwrap();
-    assert_eq!(trouble.len(), 2, "{report}");
-    assert!(
-        trouble
-            .iter()
-            .all(|t| t["what"].as_str().unwrap().starts_with("blocked: ")),
-        "{report}"
-    );
-}
-
-#[test]
-fn watches_the_tree_until_an_ask_is_addressed_to_the_caller() {
-    let polls = Arc::new(AtomicUsize::new(0));
-    let count = polls.clone();
-    let url = server(move |method, uri, _| {
         assert_eq!(method, "GET");
         match uri {
             "/rest/v1/orders/order" => ok(json!({
@@ -314,14 +219,6 @@ fn watches_the_tree_until_an_ask_is_addressed_to_the_caller() {
                 {"id":"internal","item_id":"child","asking_station_id":"build",
                  "asked_to":{"kind":"station","id":"plan"},"wait":true,"text":"Which branch?"}
             ])),
-            "/rest/v1/orders/order/asks?state=open&addressed_to=me&limit=100" => {
-                ok(if count.fetch_add(1, Ordering::Relaxed) == 0 {
-                    json!([])
-                } else {
-                    json!([{"id":"q","item_id":"root","asking_station_id":"plan",
-                        "asked_to":{"kind":"user","id":"owner"},"wait":true,"text":"Which port?"}])
-                })
-            }
             "/rest/v1/approval-requests?work_order_id=order&limit=100" => ok(json!([])),
             "/rest/v1/orders/order/history?order=desc&limit=50" => ok(json!([
                 {"kind":"ask_closed","work_item_id":"root","at":"2026-11-29T12:06:00Z",
@@ -342,7 +239,7 @@ fn watches_the_tree_until_an_ask_is_addressed_to_the_caller() {
             _ => panic!("unexpected {uri}"),
         }
     });
-    let output = matara(&url, &["show", "order", "--watch", "-o", "json"])
+    let output = matara(&url, &["show", "order", "-o", "json"])
         .output()
         .unwrap();
     assert!(
@@ -350,24 +247,15 @@ fn watches_the_tree_until_an_ask_is_addressed_to_the_caller() {
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
-    let out = String::from_utf8(output.stdout).unwrap();
-    let rows: Vec<Value> = out
-        .lines()
-        .map(|line| serde_json::from_str(line).unwrap())
-        .collect();
-    assert_eq!(polls.load(Ordering::Relaxed), 2);
-    assert_eq!(rows[0]["settled"], false);
-    assert_eq!(rows[0]["needs_you"], json!([]));
-    assert_eq!(rows[0]["status"], "waiting for an answer");
-    assert_eq!(rows[1]["settled"], true);
-    assert_eq!(rows[1]["commitment"], "A plan");
-    assert_eq!(rows[1]["items"][1]["depth"], 1);
-    assert_eq!(rows[1]["items"][1]["station"], "build");
-    assert_eq!(rows[1]["needs_you"][0]["kind"], "ask");
-    assert_eq!(rows[1]["needs_you"][0]["text"], "Which port?");
-    assert_eq!(rows[1]["percent_spent"], 25);
-    assert_eq!(rows[1]["trouble"].as_array().unwrap().len(), 2);
-    let sentences: Vec<_> = rows[1]["recent"]
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["settled"], false);
+    assert_eq!(report["status"], "waiting for an answer");
+    assert_eq!(report["commitment"], "A plan");
+    assert_eq!(report["items"][1]["depth"], 1);
+    assert_eq!(report["items"][1]["station"], "build");
+    assert_eq!(report["percent_spent"], 25);
+    assert_eq!(report["trouble"].as_array().unwrap().len(), 2);
+    let sentences: Vec<_> = report["recent"]
         .as_array()
         .unwrap()
         .iter()

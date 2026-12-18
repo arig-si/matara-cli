@@ -257,7 +257,7 @@ pub enum WorkOrderCommand {
     /// Create a Work Order on a Floor, with its input files
     #[command(after_help = CREATE_EXAMPLE)]
     Create(CreateArgs),
-    /// Show a Work Order at a glance: plan, progress, spend, what waits on you, trouble
+    /// Show a Work Order at a glance: plan, progress, spend, trouble
     #[command(after_help = SHOW_HELP)]
     Show(ShowArgs),
     /// List the Work Orders, newest first
@@ -293,9 +293,9 @@ pub enum WorkOrderCommand {
 const SHOW_HELP: &str = "\
 Reads Matara and tells, in plain words: the state and what to run next, the spend of the budget, the commitment
 the Floor made, each item of the plan with its Station, state, time and spend (and what its agent last reported
-while it works), what waits on you (open Asks, ApprovalRequests, a delivery to review, a push back, blocked items), trouble (blocked, crashed,
+while it works), trouble (blocked, crashed,
 waiting for infrastructure, quiet agents) and the latest events. Text is the default; -o json gives the same as data.
---watch draws it again every two seconds, until the Work Order ends or needs you.
+--watch draws it again every two seconds, until the Work Order ends.
 
 Example:
   matara wo show 00000000-0000-7000-8000-000012345678 --watch";
@@ -313,7 +313,7 @@ pub struct ShowArgs {
     #[arg(value_name = "WORK_ORDER_ID")]
     pub work_order_id: String,
 
-    /// Draw it again every two seconds, until the Work Order ends or needs you
+    /// Draw it again every two seconds, until the Work Order ends
     #[arg(short, long)]
     pub watch: bool,
 }
