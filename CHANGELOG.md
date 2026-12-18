@@ -18,7 +18,7 @@ All notable changes to matara-cli are listed here. The format follows [Keep a Ch
 
 ### Changed
 
-- `matara wo show` no longer lists the open Asks, waiting ApprovalRequests, delivery to review, push back and blocked Work Items, or the `matara wo retry` command for a blocked one; `--watch` stops only when the Work Order ends (#21)
+- `matara wo show` no longer lists what waits on the user, and `--watch` stops only when the Work Order ends (#21)
 - `matara wo show`, `wo resume` and `wo result` read History texts where Matara now sends them. This release needs the matching Matara: with an older one, push back reasons, delivery messages and Recent texts are missing. (#20)
 - Say user instead of person in the help, README and code, following Matara's rename; `--customer` takes a user id or an email (#16)
 - `matara docker up` no longer selects the stack's target, even when none is selected: run `matara use docker` once, or pass `--target docker`. (#13)
