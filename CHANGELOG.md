@@ -4,6 +4,10 @@ All notable changes to matara-cli are listed here. The format follows [Keep a Ch
 
 ## [Unreleased]
 
+### Changed
+
+- `matara wo accept`, `reject`, `amend`, `cancel`, `retry` and `budget` call Matara's per-command Work Item routes such as `/rest/v1/items/{id}/cancel`, which replace `/actions/{action}`. They need a Matara that has the new routes.
+
 ### Fixed
 
 - `matara wo show` no longer fails against the current Matara by asking for the `retried` History kind, which Matara refuses. Recent now also shows Blockers raised and cleared (a retry clears one), Profile changes, new repositories and untranslatable approval requests. (#18)
