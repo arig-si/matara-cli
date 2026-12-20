@@ -6,6 +6,7 @@ All notable changes to matara-cli are listed here. The format follows [Keep a Ch
 
 ### Fixed
 
+- `matara docker up` works against the current Matara again: it checks the runtime token on the Runtime API instead of the user API, which now refuses it with 403. (#24)
 - `matara wo show` no longer fails against the current Matara by asking for the `retried` History kind, which Matara refuses. Recent now also shows Blockers raised and cleared (a retry clears one), Profile changes, new repositories and untranslatable approval requests. (#18)
 - `matara wo show`, `wo list` and `wo resume` read the Work fields Matara sends today, so trouble shows again. A blocked Work Item shows each open Blocker with its reason, detail, setup output and `matara wo retry` command, a `held` Work Order is now `blocked`, and a suspended, stopped or silent runner is reported. (#19)
 
