@@ -6,7 +6,7 @@ All notable changes to matara-cli are listed here. The format follows [Keep a Ch
 
 ### Changed
 
-- `matara wo accept`, `reject`, `amend`, `cancel`, `retry` and `budget` call Matara's per-command Work Item routes such as `/rest/v1/items/{id}/cancel`, which replace `/actions/{action}`. They need a Matara that has the new routes.
+- `matara wo accept`, `reject`, `amend`, `cancel`, `retry` and `budget` call Matara's per-command Work Item routes such as `/rest/v1/items/{id}/cancel`, which replace `/actions/{action}`. They need a Matara that has the new routes. (#26)
 
 ### Fixed
 
