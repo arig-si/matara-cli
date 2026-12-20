@@ -51,7 +51,7 @@ struct Topology {
 impl Topology {
     fn read(client: &Client, id: &str) -> Result<Self, String> {
         Ok(Self {
-            groups: list(client, &format!("/revisions/{id}/groups"))?,
+            groups: list(client, &format!("/revisions/{id}/station-groups"))?,
             stations: list(client, &format!("/revisions/{id}/stations"))?,
         })
     }
@@ -460,7 +460,7 @@ fn fill(
                 write(
                     client,
                     Method::PATCH,
-                    &format!("/groups/{}", t.group_ids[&g.name]),
+                    &format!("/station-groups/{}", t.group_ids[&g.name]),
                     Some(json!({"position": g.position, "parent_group_id": parent_id})),
                 )?;
             }
@@ -468,7 +468,7 @@ fn fill(
             let made = write(
                 client,
                 Method::POST,
-                &format!("/revisions/{rev_id}/groups"),
+                &format!("/revisions/{rev_id}/station-groups"),
                 Some(json!({"name": g.name, "parent_group_id": parent_id, "position": g.position})),
             )?;
             t.group_ids.insert(g.name.clone(), text(&made, "id"));
@@ -526,7 +526,7 @@ fn fill(
                 write(
                     client,
                     Method::PATCH,
-                    &format!("/groups/{}", t.group_ids[&g.name]),
+                    &format!("/station-groups/{}", t.group_ids[&g.name]),
                     Some(json!({"root_station_id": want_id})),
                 )?;
                 t.roots.insert(g.name.clone(), Some(want_id));
@@ -596,7 +596,7 @@ fn fill(
         write(
             client,
             Method::DELETE,
-            &format!("/groups/{}", text(group, "id")),
+            &format!("/station-groups/{}", text(group, "id")),
             None,
         )?;
         eprintln!("group {}: deleted", text(group, "name"));
