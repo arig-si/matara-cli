@@ -231,7 +231,7 @@ pub fn item_action(
     action: &str,
     body: &Value,
 ) -> Result<Value, Error> {
-    let path = format!("/items/{}/actions/{action}", encode(item_id));
+    let path = format!("/items/{}/{}", encode(item_id), action.replace('_', "-"));
     let (_, mut response) = client.write(Method::POST, &path, Some(body))?;
     Ok(response["data"].take())
 }

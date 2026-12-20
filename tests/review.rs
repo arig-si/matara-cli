@@ -18,25 +18,25 @@ fn sends_root_actions_even_when_the_snapshot_has_a_different_state() {
         ("POST", path) => {
             let body = serde_json::from_slice::<Value>(body).unwrap();
             match path {
-                "/rest/v1/items/root/actions/accept" => {
+                "/rest/v1/items/root/accept" => {
                     assert_eq!(body, json!({}));
                     ok(json!({"id":"root","state":"accepted"}))
                 }
-                "/rest/v1/items/root/actions/reject" => {
+                "/rest/v1/items/root/reject" => {
                     assert_eq!(body, json!({"reason":"Please fix it.\n"}));
                     json_response(
                         StatusCode::CONFLICT,
                         json!({"errors":{"detail":"State conflict"}}),
                     )
                 }
-                "/rest/v1/items/root/actions/amend" => {
+                "/rest/v1/items/root/amend" => {
                     assert_eq!(
                         body,
                         json!({"reply":"Use 42.","title":"New Title","request":"Please fix it.\n"})
                     );
                     ok(json!({"id":"root","state":"in_handoff"}))
                 }
-                "/rest/v1/items/root/actions/cancel" => {
+                "/rest/v1/items/root/cancel" => {
                     assert_eq!(body, json!({"reason":"No longer needed"}));
                     ok(json!({"id":"root","state":"cancelled"}))
                 }
