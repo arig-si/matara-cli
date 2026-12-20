@@ -264,8 +264,8 @@ async fn route(
                 .filter(|v| v["floor_id"] == *id)
                 .cloned(),
         ),
-        (Method::GET, ["revisions", id, kind @ ("groups" | "stations")]) => {
-            let rows = if *kind == "groups" {
+        (Method::GET, ["revisions", id, kind @ ("station-groups" | "stations")]) => {
+            let rows = if *kind == "station-groups" {
                 &f.groups
             } else {
                 &f.stations
@@ -273,7 +273,7 @@ async fn route(
             page(rows.values().filter(|v| v["revision_id"] == *id).cloned())
         }
         (Method::POST, ["revisions", id, "fork"]) => f.fork(id),
-        (Method::POST, ["revisions", id, "groups"]) => {
+        (Method::POST, ["revisions", id, "station-groups"]) => {
             let mut group = json_body();
             let group_id = f.id();
             group["id"] = json!(group_id);
@@ -305,11 +305,17 @@ async fn route(
             f.stations.insert(sid, station.clone());
             resource(&station)
         }
-        (Method::PATCH, [kind @ ("floors" | "revisions" | "groups" | "stations"), id]) => {
+        (
+            Method::PATCH,
+            [
+                kind @ ("floors" | "revisions" | "station-groups" | "stations"),
+                id,
+            ],
+        ) => {
             let rows = match *kind {
                 "floors" => &mut f.floors,
                 "revisions" => &mut f.revisions,
-                "groups" => &mut f.groups,
+                "station-groups" => &mut f.groups,
                 _ => &mut f.stations,
             };
             let patch = json_body();
@@ -347,7 +353,7 @@ async fn route(
                 .extend(patch.as_object().unwrap().clone());
             resource(row)
         }
-        (Method::DELETE, ["groups", id]) => resource(&f.groups.remove(*id).unwrap()),
+        (Method::DELETE, ["station-groups", id]) => resource(&f.groups.remove(*id).unwrap()),
         (Method::DELETE, ["stations", id]) => {
             for group in f
                 .groups

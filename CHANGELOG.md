@@ -22,6 +22,7 @@ All notable changes to matara-cli are listed here. The format follows [Keep a Ch
 
 ### Changed
 
+- Call the Station Group routes by their domain name, `station-groups`; this needs a Matara that serves them (#25)
 - `matara wo show` no longer lists what waits on the user, and `--watch` stops only when the Work Order ends (#21)
 - `matara wo show`, `wo resume` and `wo result` read History texts where Matara now sends them. This release needs the matching Matara: with an older one, push back reasons, delivery messages and Recent texts are missing. (#20)
 - Say user instead of person in the help, README and code, following Matara's rename; `--customer` takes a user id or an email (#16)
