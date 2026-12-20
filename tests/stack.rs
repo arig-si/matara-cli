@@ -42,18 +42,11 @@ fn start_matara_with_registry(registry: Arc<Mutex<Registry>>) -> u16 {
         .route("/favicon.ico", get(|| async { "ok" }))
         .route(
             "/rest/v1/floors",
-            get(|headers: axum::http::HeaderMap| async move {
-                match headers.get("authorization").and_then(|h| h.to_str().ok()) {
-                    Some("Bearer mtr_owner_secret" | "Bearer mtr_runtime_secret") => (
-                        StatusCode::OK,
-                        Json(json!({"data": [], "next_after": null})),
-                    ),
-                    _ => (
-                        StatusCode::UNAUTHORIZED,
-                        Json(json!({"detail": "unauthorized"})),
-                    ),
-                }
-            }),
+            get(|headers| floors(headers, "Bearer mtr_owner_secret", "Bearer mtr_runtime_secret")),
+        )
+        .route(
+            "/runtime/v1/floors",
+            get(|headers| floors(headers, "Bearer mtr_runtime_secret", "Bearer mtr_owner_secret")),
         )
         .route("/rest/v1/extensions", get({
             let registry = Arc::clone(&registry);
@@ -99,6 +92,28 @@ fn start_matara_with_registry(registry: Arc<Mutex<Registry>>) -> u16 {
         });
     });
     port
+}
+
+/// A list of floors for the token the route is for; 403 for the other kind of token, 401 for any other.
+async fn floors(
+    headers: axum::http::HeaderMap,
+    accepted: &str,
+    forbidden: &str,
+) -> (StatusCode, Json<Value>) {
+    match headers.get("authorization").and_then(|h| h.to_str().ok()) {
+        Some(h) if h == accepted => (
+            StatusCode::OK,
+            Json(json!({"data": [], "next_after": null})),
+        ),
+        Some(h) if h == forbidden => (
+            StatusCode::FORBIDDEN,
+            Json(json!({"detail": "another kind of token"})),
+        ),
+        _ => (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({"detail": "unauthorized"})),
+        ),
+    }
 }
 
 /// A Docker stub that records commands and returns release credentials.
@@ -283,6 +298,43 @@ fn up_saves_the_token_privately_and_twice_changes_nothing() {
     assert_eq!(calls.matches("bin/runtime-token").count(), 1, "{calls}");
     assert!(
         calls.find("bin/runtime-token").unwrap() < calls.find("--no-deps matara-docker").unwrap()
+    );
+}
+
+#[test]
+fn up_replaces_the_tokens_matara_refuses() {
+    let tmp = tempfile::tempdir().unwrap();
+    let port = start_matara();
+    let bin = fake_docker(tmp.path());
+    let home = tmp.path().join("home");
+    let first = matara(&home, &bin, port, &["up"]);
+    assert!(first.status.success(), "{}", text(&first));
+
+    let secrets = home.join(".matara/docker/secrets");
+    std::fs::write(secrets.join("runtime-token"), "mtr_runtime_revoked\n").unwrap();
+    let second = matara(&home, &bin, port, &["up"]);
+    assert!(second.status.success(), "{}", text(&second));
+    let calls = std::fs::read_to_string(tmp.path().join("calls")).unwrap();
+    assert_eq!(calls.matches("bin/first-owner").count(), 1, "{calls}");
+    assert_eq!(calls.matches("bin/runtime-token").count(), 2, "{calls}");
+    assert_eq!(
+        std::fs::read_to_string(secrets.join("runtime-token"))
+            .unwrap()
+            .trim(),
+        "mtr_runtime_secret"
+    );
+
+    std::fs::write(secrets.join("owner-token"), "mtr_owner_revoked\n").unwrap();
+    let third = matara(&home, &bin, port, &["up"]);
+    assert!(third.status.success(), "{}", text(&third));
+    let calls = std::fs::read_to_string(tmp.path().join("calls")).unwrap();
+    assert_eq!(calls.matches("bin/first-owner").count(), 2, "{calls}");
+    assert_eq!(calls.matches("bin/runtime-token").count(), 2, "{calls}");
+    assert_eq!(
+        std::fs::read_to_string(secrets.join("owner-token"))
+            .unwrap()
+            .trim(),
+        "mtr_owner_secret"
     );
 }
 
