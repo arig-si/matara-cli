@@ -448,6 +448,13 @@ pub fn rest_base(url: &str) -> Result<String, String> {
     }
 }
 
+/// The base of Matara's Runtime API for the address a user gives, next to its REST base.
+pub fn runtime_base(url: &str) -> Result<String, String> {
+    let rest = rest_base(url)?;
+    let root = rest.strip_suffix("/rest/v1").unwrap_or(&rest);
+    Ok(format!("{root}/runtime/v1"))
+}
+
 /// Whether the authority of `rest` (what follows `scheme://`) names this machine.
 fn is_local(rest: &str) -> bool {
     let authority = rest.split('/').next().unwrap_or("");
@@ -494,6 +501,26 @@ mod tests {
             "https://example.com/?a=1",
         ] {
             assert!(rest_base(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn finds_the_runtime_base() {
+        for (given, base) in [
+            (
+                "https://matara.example.com",
+                "https://matara.example.com/runtime/v1",
+            ),
+            (
+                "http://localhost:4000/rest/v1/",
+                "http://localhost:4000/runtime/v1",
+            ),
+            (
+                "https://example.com/matara",
+                "https://example.com/matara/runtime/v1",
+            ),
+        ] {
+            assert_eq!(runtime_base(given).as_deref(), Ok(base), "{given}");
         }
     }
 

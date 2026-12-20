@@ -17,7 +17,7 @@ pub const RUNTIME_TOKEN: &str = "secrets/runtime-token";
 pub fn owner(compose: &Compose, dir: &Path, url: &str, target_name: &str) -> Result<(), String> {
     let mut saved = config::load()?;
     for token in owner_tokens(&saved, dir, url)? {
-        if token_works(url, &token)? {
+        if token_works(&api::rest_base(url)?, &token)? {
             return save_owner_token(&mut saved, dir, url, &token, target_name);
         }
     }
@@ -64,7 +64,9 @@ pub fn owner_tokens(saved: &Config, dir: &Path, url: &str) -> Result<Vec<String>
 pub fn runtime(compose: &Compose, dir: &Path, url: &str) -> Result<String, String> {
     let path = dir.join(RUNTIME_TOKEN);
     match fs::read_to_string(&path) {
-        Ok(token) if !token.trim().is_empty() && token_works(url, token.trim())? => {
+        Ok(token)
+            if !token.trim().is_empty() && token_works(&api::runtime_base(url)?, token.trim())? =>
+        {
             return Ok(sha256_hex(token.trim().as_bytes()));
         }
         Ok(_) => {}
@@ -127,9 +129,9 @@ fn save_owner_token(
     Ok(())
 }
 
-/// True when Matara accepts the token; false when it refuses it.
-fn token_works(url: &str, token: &str) -> Result<bool, String> {
-    let client = Client::new(api::rest_base(url)?, token.to_owned())?;
+/// True when the API at `base` accepts the token; false when it refuses it.
+fn token_works(base: &str, token: &str) -> Result<bool, String> {
+    let client = Client::new(base.to_owned(), token.to_owned())?;
     match client.get("/floors?limit=1") {
         Ok(_) => Ok(true),
         Err(Error::Refused(p)) if p.status == 401 => Ok(false),
