@@ -77,6 +77,7 @@ A Root Station sends to the other Stations in its own group and the Root Station
 | `name` | Key | Required and unique among Stations in the Revision. |
 | `position` | nonnegative integer | Order in the group, then by name. Defaults to 0. |
 | `title` | string | Optional display name, up to 200 characters. |
+| `worker` | map | How the Station's work is done. Optional; without it the Station runs the Ducktory Harness. See Worker below. |
 | `profiles` | list of profiles | Run profiles in order. A non-empty list has exactly one recommended profile. |
 | `skills` | list of Keys | Names of Skill folders in the Revision. At most 100 distinct names. |
 | `mcp_servers` | list of HTTP MCP servers | Shared by the Station's Codex and Claude Code profiles. Defaults to an empty list. |
@@ -84,6 +85,26 @@ A Root Station sends to the other Stations in its own group and the Root Station
 | `setup` | string or null | Shell script run before the Station's local harness starts. A null or omitted value means no script. An empty string declares a no-op script. |
 
 A Station's `prompt.md` can hold up to 10,000 characters. Its `job.md` can hold up to 500.
+
+## Worker
+
+```yaml
+worker:
+  llm:
+    harness:
+      claude-code: { model: claude-sonnet-5-5 }
+    workbench:
+      requires: { gpu: nvidia }
+```
+
+| Key | Type | Meaning |
+|---|---|---|
+| `llm` | map | The only key of `worker`. |
+| `llm.harness` | map | Required, with exactly one key: the Harness's name, such as `ducktory`, `claude-code` or `codex`. Its value is that Harness's settings, which Matara stores as written and doesn't check. |
+| `llm.workbench` | map | Optional. |
+| `llm.workbench.requires` | map of strings | Labels a Workbench Offer must carry, each with the same value. Defaults to none. |
+
+A Station without `worker` runs the Ducktory Harness with no settings and no requirements. `matara floor export` omits a `worker` that says exactly that.
 
 ## Profiles
 

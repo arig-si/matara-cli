@@ -381,6 +381,7 @@ fn station_fields(s: &floor_def::Station, current: Option<&Value>) -> Value {
         "job": s.job,
         "prompt": s.prompt,
         "profiles": s.profiles,
+        "worker": s.worker.clone().unwrap_or_else(floor_def::Worker::ducktory),
         "mcp_servers": s.mcp_servers.as_ref().map_or_else(|| json!([]), |servers| json!(servers)),
         "skills": s.skills,
         "position": s.position,
