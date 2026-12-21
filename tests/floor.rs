@@ -1068,6 +1068,51 @@ fn rejects_an_invalid_worker_before_connecting() {
 }
 
 #[test]
+fn a_spelled_out_default_worker_loads_and_a_removed_worker_resets_the_station() {
+    let (url, state) = serve();
+    let dir = tempfile::tempdir().unwrap();
+    let root = floor_folder(dir.path());
+    success(load(&url, &root, &[]));
+    let spelled = FLOOR_YAML.replace(
+        "          worker:\n            llm:\n              harness:\n                claude-code: {model: claude-sonnet-5-5}\n              workbench:\n                requires: {gpu: nvidia}\n",
+        "          worker: {llm: {harness: {ducktory: {}}, workbench: {requires: {}}}}\n",
+    );
+    assert_ne!(spelled, FLOOR_YAML);
+    put_file(&root, "floor.yaml", &spelled);
+    let second = success(load(&url, &root, &["--make-default"]));
+    let fake = state.lock().unwrap();
+    let tester = fake
+        .stations
+        .values()
+        .find(|s| s["name"] == "tester" && s["revision_id"] == second["revision_id"])
+        .unwrap();
+    assert_eq!(
+        tester["worker"],
+        json!({"llm": {"harness": {"ducktory": {}}}})
+    );
+}
+
+#[test]
+fn rejects_an_empty_label_name_and_too_many_labels_before_connecting() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = floor_folder(dir.path());
+    let many = (0..51)
+        .map(|n| format!("l{n}: x"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    for requires in ["{\"\": x}".to_owned(), format!("{{{many}}}")] {
+        let yaml = FLOOR_YAML.replace("{gpu: nvidia}", &requires);
+        put_file(&root, "floor.yaml", &yaml);
+        let out = load("unusable-address", &root, &[]);
+        let error = stderr(&out);
+        assert!(
+            !out.status.success() && error.contains("requires"),
+            "{error}"
+        );
+    }
+}
+
+#[test]
 fn rejects_invalid_extensions_and_setup_before_connecting() {
     let dir = tempfile::tempdir().unwrap();
     let root = floor_folder(dir.path());

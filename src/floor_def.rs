@@ -154,7 +154,39 @@ impl Worker {
         }
     }
 
+    /// `None` for what Matara reads as the default: the Ducktory Harness with no requirements.
+    pub fn declared(mut self) -> Option<Self> {
+        if self
+            .llm
+            .workbench
+            .as_ref()
+            .is_some_and(|w| w.requires.is_empty())
+        {
+            self.llm.workbench = None;
+        }
+        (self != Self::ducktory()).then_some(self)
+    }
+
     fn problems(&self, at: &str, problems: &mut Vec<String>) {
+        if let Some(workbench) = &self.llm.workbench {
+            if workbench.requires.len() > 50 {
+                problems.push(format!(
+                    "{at}.worker.llm.workbench.requires: at most 50 labels"
+                ));
+            }
+            for (name, value) in &workbench.requires {
+                if name.is_empty() || name.chars().count() > 100 {
+                    problems.push(format!(
+                        "{at}.worker.llm.workbench.requires: label name {name:?} must have 1 to 100 characters"
+                    ));
+                }
+                if value.chars().count() > 200 {
+                    problems.push(format!(
+                        "{at}.worker.llm.workbench.requires.{name}: at most 200 characters"
+                    ));
+                }
+            }
+        }
         let harness = &self.llm.harness;
         if harness.len() != 1 {
             problems.push(format!(
@@ -415,6 +447,7 @@ fn read_station(
         );
         s.job = read_text(&dir.join("job.md"), &format!("{rel}/job.md"), problems);
     }
+    s.worker = s.worker.take().and_then(Worker::declared);
     if let Some(worker) = &s.worker {
         worker.problems(&format!("Station {:?}", s.name), problems);
     }
@@ -895,7 +928,7 @@ pub fn from_remote(
                     text(s, "name")
                 )
             })?
-            .filter(|worker| *worker != Worker::ducktory());
+            .and_then(Worker::declared);
         let mcp_servers = s
             .get("mcp_servers")
             .filter(|value| !value.as_array().is_some_and(Vec::is_empty))
