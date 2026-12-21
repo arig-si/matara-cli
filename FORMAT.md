@@ -102,9 +102,9 @@ worker:
 | `llm` | map | The only key of `worker`. |
 | `llm.harness` | map | Required, with exactly one key: the Harness's name, such as `ducktory`, `claude-code` or `codex`. Its value is that Harness's settings, which Matara stores as written and doesn't check. |
 | `llm.workbench` | map | Optional. |
-| `llm.workbench.requires` | map of strings | Labels a Workbench Offer must carry, each with the same value. Defaults to none. |
+| `llm.workbench.requires` | map of strings | Labels a Workbench Offer must carry, each with the same value. Defaults to none. At most 50 labels; a name has 1 to 100 characters and a value up to 200. |
 
-A Station without `worker` runs the Ducktory Harness with no settings and no requirements. `matara floor export` omits a `worker` that says exactly that.
+Loading replaces a Station's `worker` whole: leaving out `workbench`, or `worker`, clears what the base Revision declared. A Station without `worker` runs the Ducktory Harness with no settings and no requirements. `matara floor export` omits a `worker` that says exactly that, and a `worker` you spell out as the default loads without a difference.
 
 ## Profiles
 
