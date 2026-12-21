@@ -12,7 +12,8 @@ use std::{fs, path::Path, process::Command};
 fn sends_root_actions_even_when_the_snapshot_has_a_different_state() {
     let url = server(|method, uri, body| match (method, uri) {
         ("GET", "/rest/v1/orders/order") => ok(json!({
-            "id":"order","root_item_id":"root","title":"Example","state":"in_work"
+            "id":"order","root_work_item_id":"root",
+            "root_work_item":{"id":"root","title":"Example","state":"in_work"}
         })),
         ("GET", "/rest/v1/items/root") => ok(json!({"id":"root","state":"in_work","attempt":1})),
         ("POST", path) => {
@@ -131,9 +132,8 @@ fn downloads_and_clones_a_returned_bundle_for_the_selected_round() {
     let url = server(move |method, uri, _| {
         assert_eq!(method, "GET");
         match uri {
-            "/rest/v1/orders/order" => {
-                ok(json!({"root_item_id":"root","floor_id":"floor","state":"in_review"}))
-            }
+            "/rest/v1/orders/order" => ok(json!({"root_work_item_id":"root","floor_id":"floor",
+                    "root_work_item":{"state":"in_review"}})),
             "/rest/v1/orders/order/history?kind=returned&limit=100" => ok(json!([
                 {"work_item_id":"root","attempt":1,"result":"First delivery.","detail":{"attachments":[
                     {"label":"app.bundle","file":{"sha256":digest}}, {"label":"docs","url":"https://example.com/"}

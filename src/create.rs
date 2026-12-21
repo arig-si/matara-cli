@@ -206,7 +206,7 @@ pub fn run(args: &CreateArgs, plan: &Plan, client: &Client, output: Output) -> R
     let id = created["id"]
         .as_str()
         .ok_or("Matara returned no Work Order id")?;
-    let state = text(created, "state").replace('_', " ");
+    let state = text(&created["root_work_item"], "state").replace('_', " ");
     eprintln!(
         "Created Work Order {} on {}, {}.",
         printable(id),

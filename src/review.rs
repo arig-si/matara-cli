@@ -16,7 +16,7 @@ use crate::{
     cli::Output,
     money,
     term::printable,
-    work_order::{item_action, order, root_events, root_id},
+    work_order::{item_action, order, root_events, root_id, root_item},
 };
 
 fn text(v: &Value, k: &str) -> String {
@@ -222,7 +222,7 @@ pub fn download(
         return Err(match (round, all.is_empty()) {
             (_, true) => format!(
                 "Work Order {id} has returned nothing yet; it is {}",
-                printable(&text(&wo, "state").replace('_', " "))
+                printable(&text(root_item(&wo), "state").replace('_', " "))
             ),
             (Some(n), false) => {
                 let rounds: Vec<String> = all.iter().map(|e| e["attempt"].to_string()).collect();
@@ -235,7 +235,7 @@ pub fn download(
         });
     };
     let n = ev["attempt"].as_i64().unwrap_or(0);
-    let state = text(&wo, "state");
+    let state = text(root_item(&wo), "state");
     if state != "in_review" {
         eprintln!(
             "Note: Work Order {id} is {}, not in review, so this is round {n}'s delivery as it was then.",
@@ -369,7 +369,7 @@ pub fn act(
         .map_err(|e| e.to_string())?;
     let item = &item["data"];
     let round = item["attempt"].as_i64().unwrap_or(1);
-    eprintln!("Work Order  {}", printable(&text(&wo, "title")));
+    eprintln!("Work Order  {}", printable(&text(root_item(&wo), "title")));
     eprintln!("Round       {round}");
     if action == "amend" && item["state"] == "pushed_back" {
         let events = root_events(client, id, root, "pushed_back").map_err(|e| e.to_string())?;
@@ -385,8 +385,8 @@ pub fn act(
     }
     eprintln!(
         "Spent       {} of {}",
-        money::dollars_and_cents(nano(&wo, "spent_nano")),
-        money::dollars_and_cents(nano(&wo, "budget_nano"))
+        money::dollars_and_cents(nano(root_item(&wo), "spent_nano")),
+        money::dollars_and_cents(nano(root_item(&wo), "budget_nano"))
     );
     if let Some(reason) = body["reason"].as_str() {
         eprintln!("Reason      {}", printable(reason));
