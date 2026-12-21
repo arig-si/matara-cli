@@ -7,7 +7,7 @@ use std::{
 };
 
 use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value};
+use serde_json::{Map, Value, json};
 use serde_norway::Value as Yaml;
 
 use crate::archive::{self, Entry, Files, ignorable};
@@ -91,6 +91,8 @@ pub struct Station {
     pub prompt: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub profiles: Vec<Profile>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worker: Option<Worker>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub skills: Vec<String>,
     // Preserve presence through preflight so remote-acp also rejects an explicit empty list.
@@ -116,6 +118,62 @@ pub struct Station {
 
 fn present_yaml<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Yaml>, D::Error> {
     Yaml::deserialize(d).map(Some)
+}
+
+/// How a Station's work is done. `llm` is its one key.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Worker {
+    pub llm: Llm,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Llm {
+    /// One key, the Harness's name, whose value is that Harness's settings.
+    pub harness: Map<String, Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workbench: Option<Workbench>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Workbench {
+    #[serde(default)]
+    pub requires: BTreeMap<String, String>,
+}
+
+impl Worker {
+    /// What Matara returns for a Station that declares no `worker`.
+    pub fn ducktory() -> Self {
+        Worker {
+            llm: Llm {
+                harness: Map::from_iter([("ducktory".to_owned(), json!({}))]),
+                workbench: None,
+            },
+        }
+    }
+
+    fn problems(&self, at: &str, problems: &mut Vec<String>) {
+        let harness = &self.llm.harness;
+        if harness.len() != 1 {
+            problems.push(format!(
+                "{at}.worker.llm.harness: expected exactly one key, the Harness's name"
+            ));
+        }
+        for (name, settings) in harness {
+            if !is_key(name) {
+                problems.push(format!(
+                    "{at}.worker.llm.harness: {name:?} is not a Key (lowercase letters, digits and `-`, at most 64)"
+                ));
+            }
+            if !settings.is_object() {
+                problems.push(format!(
+                    "{at}.worker.llm.harness.{name}: expected a mapping of settings"
+                ));
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -356,6 +414,9 @@ fn read_station(
             problems,
         );
         s.job = read_text(&dir.join("job.md"), &format!("{rel}/job.md"), problems);
+    }
+    if let Some(worker) = &s.worker {
+        worker.problems(&format!("Station {:?}", s.name), problems);
     }
     validate_mcp_servers(s, problems);
     validate_extensions_and_setup(s, problems);
@@ -822,6 +883,19 @@ pub fn from_remote(
                 )
             })?
             .unwrap_or_default();
+        let worker = s
+            .get("worker")
+            .filter(|value| !value.is_null())
+            .cloned()
+            .map(serde_json::from_value::<Worker>)
+            .transpose()
+            .map_err(|e| {
+                format!(
+                    "Station {:?}: its worker is not as expected: {e}",
+                    text(s, "name")
+                )
+            })?
+            .filter(|worker| *worker != Worker::ducktory());
         let mcp_servers = s
             .get("mcp_servers")
             .filter(|value| !value.as_array().is_some_and(Vec::is_empty))
@@ -840,6 +914,7 @@ pub fn from_remote(
             job: opt_text(s, "job"),
             prompt: opt_text(s, "prompt"),
             profiles,
+            worker,
             skills: s
                 .get("skills")
                 .and_then(Value::as_array)
@@ -1025,6 +1100,12 @@ pub fn diff(want: &FloorDef, got: &FloorDef) -> Vec<String> {
                     format!("station {n}.profiles"),
                     &a.profiles,
                     &b.profiles,
+                );
+                cmp(
+                    &mut out,
+                    format!("station {n}.worker"),
+                    &a.worker,
+                    &b.worker,
                 );
                 if a.extensions != b.extensions {
                     out.push(format!("station {n}.extensions: declarations differ"));
