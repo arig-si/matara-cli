@@ -148,14 +148,14 @@ fn recent(client: &Client, path: &str, history: &str) -> Result<Vec<Value>, Erro
     Ok(response["data"].as_array().cloned().unwrap_or_default())
 }
 
-/// A user's email. Matara shows a user only to Owners, Admins and that user, so for anyone else it is `A user`.
+/// A user's email. Matara shows a user only to Owners, Admins and that user, so for anyone else the name is the id.
 fn user_name(client: &Client, id: &str) -> String {
     client
         .get(&format!("/users/{}", encode(id)))
         .ok()
         .map(|response| shown(&response["data"], "email"))
         .filter(|email| !email.is_empty())
-        .unwrap_or_else(|| "A user".to_owned())
+        .unwrap_or_else(|| id.to_owned())
 }
 
 pub fn station_names(client: &Client, revision_id: &str) -> HashMap<String, String> {
@@ -498,10 +498,7 @@ fn sentence(
         let id = text(&e["actor"], "id");
         match text(&e["actor"], "kind").as_str() {
             "system" => "Matara".to_owned(),
-            "user" => users
-                .get(&id)
-                .cloned()
-                .unwrap_or_else(|| "A user".to_owned()),
+            "user" => users.get(&id).cloned().unwrap_or(id),
             "station" => stations
                 .get(&id)
                 .map(|name| printable(name))
