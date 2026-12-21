@@ -18,7 +18,7 @@ use crate::{
     },
     term::printable,
     work_order::{
-        ApprovalRequest, answer_approval, answer_ask, open_asks, order, root_events,
+        ApprovalRequest, answer_approval, answer_ask, open_asks, order, root_events, root_item,
         waiting_approvals,
     },
 };
@@ -95,12 +95,24 @@ fn fetch(
     stations: &mut Option<std::collections::HashMap<String, String>>,
 ) -> Result<View, Error> {
     let wo = order(client, id)?;
-    let root = text(&wo, "root_item_id");
+    let root = text(&wo, "root_work_item_id");
+    let own = root_item(&wo);
     let item = client.get(&format!("/items/{}", encode(root)))?;
     let item = &item["data"];
     let asks = open_asks(client, id, true)?;
+    let approvals = waiting_approvals(client, id)?;
+    let gave_up = open_blockers(item).iter().any(|b| b["reason"] == "gave_up");
+    let run = if gave_up {
+        match client.get(&format!("/items/{}/run", encode(root))) {
+            Ok(mut run) => run["data"].take(),
+            Err(Error::Refused(p)) if p.status == 404 => Value::Null,
+            Err(e) => return Err(e),
+        }
+    } else {
+        Value::Null
+    };
     let stations = stations.get_or_insert_with(|| station_names(client, text(&wo, "revision_id")));
-    let state = text(&wo, "state");
+    let state = text(own, "state");
     let returned = if state == "in_review" {
         let floor = encode(text(&wo, "floor_id"));
         let deliveries = item["returned_attachments"]
@@ -138,10 +150,10 @@ fn fetch(
     };
     Ok(View {
         id: id.to_owned(),
-        title: printable(text(&wo, "title")),
+        title: printable(text(own, "title")),
         state: state.to_owned(),
-        budget_nano: wo["budget_nano"].as_i64().unwrap_or_default(),
-        spent_nano: wo["spent_nano"].as_i64().unwrap_or_default(),
+        budget_nano: own["budget_nano"].as_i64().unwrap_or_default(),
+        spent_nano: own["spent_nano"].as_i64().unwrap_or_default(),
         asks: asks
             .iter()
             .map(|q| Ask {
@@ -154,8 +166,8 @@ fn fetch(
                 wait: q["wait"].as_bool().unwrap_or_default(),
             })
             .collect(),
-        approvals: waiting_approvals(client, id)?,
-        approval_waiting: wo["approval_waiting"] == true,
+        approval_waiting: !approvals.is_empty(),
+        approvals,
         returned,
         pushed_back,
         root_item_id: root.to_owned(),
@@ -164,7 +176,7 @@ fn fetch(
             .map(|b| Blocker {
                 why: blocker_why(text(b, "reason")),
                 detail: printable(text(b, "detail")),
-                setup_output: item["setup_output"]
+                setup_output: run["setup_output"]
                     .as_str()
                     .filter(|tail| b["reason"] == "gave_up" && !tail.is_empty())
                     .map(printable),

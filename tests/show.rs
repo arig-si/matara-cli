@@ -12,8 +12,8 @@ fn blocker(item_id: &str, reason: &str, detail: &str) -> Value {
         "cleared_at": null})
 }
 
-fn run(number: u32, value: &str, reason: Option<&str>, crashes: u32) -> Value {
-    json!({"number": number, "session": null, "heard": null, "not_responding": null,
+fn run(item: &str, number: u32, value: &str, reason: Option<&str>, crashes: u32) -> Value {
+    json!({"work_item_id": item, "number": number, "session": null, "heard": null, "not_responding": null,
         "silences": 0, "parked_since": null,
         "state": {"value": value, "run": 1, "since": "2026-11-29T12:00:00Z", "reason": reason,
             "waiting_for": null, "crashes": crashes}})
@@ -26,36 +26,53 @@ fn shows_a_setup_failure_as_blocked_with_its_exact_authorized_tail() {
         assert_eq!(method, "GET");
         let path = uri.strip_prefix("/rest/v1/orders/").unwrap_or(uri);
         match path.split_once('/').unwrap_or((path, "")) {
-            (id @ ("blocked" | "private" | "normal"), "") => ok(json!({
-                "id": id, "title": "Prepare tools", "state": "in_handoff", "root_item_id": "root",
-                "blocked": id != "normal",
-                "floor_id": "floor", "revision_id": "rev"
-            })),
-            (id @ ("blocked" | "private" | "normal"), "items?limit=100") => {
+            (id @ ("blocked" | "private" | "normal"), "") => {
                 let mut root = json!({"id": "root", "station_id": "build", "state": "in_handoff",
-                    "title": "Prepare tools", "blockers": [], "run": null});
+                    "title": "Prepare tools", "blockers": []});
                 if id != "normal" {
                     root["blockers"] =
                         json!([blocker("root", "gave_up", "setup failed (exit 17)")]);
-                    if id == "blocked" {
-                        root["setup_output"] = json!(TAIL);
-                    }
+                }
+                ok(json!({
+                    "id": id, "root_work_item_id": "root", "root_work_item": root,
+                    "floor_id": "floor", "revision_id": "rev"
+                }))
+            }
+            (id @ ("blocked" | "private" | "normal"), "items?limit=100") => {
+                let mut root = json!({"id": "root", "station_id": "build", "state": "in_handoff",
+                    "title": "Prepare tools", "blockers": []});
+                if id != "normal" {
+                    root["blockers"] =
+                        json!([blocker("root", "gave_up", "setup failed (exit 17)")]);
                 }
                 ok(json!([root]))
+            }
+            (id @ ("blocked" | "private" | "normal"), "runs?limit=100") => {
+                if id == "blocked" {
+                    let mut run = run("root", 1, "running", None, 0);
+                    run["setup_output"] = json!(TAIL);
+                    ok(json!([run]))
+                } else {
+                    ok(json!([]))
+                }
             }
             _ if uri == "/rest/v1/revisions/rev/stations?limit=100" => {
                 ok(json!([{"id": "build", "name": "build"}]))
             }
             _ if uri == "/rest/v1/orders?order=desc&limit=20" => ok(json!([
-                {"id": "blocked", "title": "Prepare tools", "state": "in_handoff", "blocked": true},
-                {"id": "normal", "title": "Normal order", "state": "in_handoff", "blocked": false},
-                {"id": "finished", "title": "Finished order", "state": "accepted", "blocked": true}
+                {"id": "blocked", "root_work_item": {"title": "Prepare tools", "state": "in_handoff",
+                    "blockers": [blocker("root", "gave_up", "")]}},
+                {"id": "normal", "root_work_item": {"title": "Normal order", "state": "in_handoff",
+                    "blockers": []}},
+                {"id": "finished", "root_work_item": {"title": "Finished order", "state": "accepted",
+                    "blockers": [blocker("root", "gave_up", "")]}}
             ])),
             _ if uri.contains("/floors?")
                 || uri.contains("/revisions?")
                 || uri.contains("/asks?")
                 || uri.contains("/approval-requests?")
-                || uri.contains("/history?") =>
+                || uri.contains("/history?")
+                || uri.contains("/approval-history?") =>
             {
                 ok(json!([]))
             }
@@ -123,18 +140,24 @@ fn shows_image_rejection_reasons_of_each_item() {
         assert_eq!(method, "GET");
         match uri {
             "/rest/v1/orders/order" => ok(json!({
-                "id": "order", "root_item_id": "root", "title": "Prepare tools",
-                "state": "in_work", "floor_id": "floor", "revision_id": "rev", "blocked": true
+                "id": "order", "root_work_item_id": "root", "floor_id": "floor", "revision_id": "rev",
+                "root_work_item": {"id": "root", "title": "Prepare tools", "state": "in_work",
+                    "blockers": [blocker("root", "image_incompatible", REASON)]}
             })),
+            "/rest/v1/orders/order/runs?limit=100" => ok(json!([run(
+                "root",
+                1,
+                "image_incompatible",
+                Some(REASON),
+                0
+            )])),
             "/rest/v1/orders/order/items?limit=100" => ok(json!([{
                 "id": "root", "station_id": "build", "title": "Prepare tools", "state": "in_work",
-                "blockers": [blocker("root", "image_incompatible", REASON)],
-                "run": run(1, "image_incompatible", Some(REASON), 0)
+                "blockers": [blocker("root", "image_incompatible", REASON)]
             }, {
                 "id": "child", "parent_id": "root", "station_id": "build",
                 "title": "Build with custom tools", "state": "in_work",
-                "blockers": [blocker("child", "image_incompatible", CHILD_REASON)],
-                "run": null
+                "blockers": [blocker("child", "image_incompatible", CHILD_REASON)]
             }])),
             "/rest/v1/revisions/rev/stations?limit=100" => {
                 ok(json!([{"id": "build", "name": "build"}]))
@@ -143,7 +166,8 @@ fn shows_image_rejection_reasons_of_each_item() {
                 || uri.contains("/revisions?")
                 || uri.contains("/asks?")
                 || uri.contains("/approval-requests?")
-                || uri.contains("/history?") =>
+                || uri.contains("/history?")
+                || uri.contains("/approval-history?") =>
             {
                 ok(json!([]))
             }
@@ -196,20 +220,27 @@ fn shows_the_tree_and_the_latest_events() {
         assert_eq!(method, "GET");
         match uri {
             "/rest/v1/orders/order" => ok(json!({
-                "id":"order","title":"Example","state":"in_work","root_item_id":"root",
-                "floor_id":"floor","revision_id":"rev","budget_nano":10_000_000_000i64,
-                "spent_nano":2_500_000_000i64,"submitted_by":{"kind":"user","id":"owner"}
+                "id":"order","root_work_item_id":"root","floor_id":"floor","revision_id":"rev",
+                "root_work_item":{"id":"root","title":"Example","state":"in_work","blockers":[],
+                    "budget_nano":10_000_000_000i64,"spent_nano":2_500_000_000i64},
+                "submitted_by":{"kind":"user","id":"owner"}
             })),
             "/rest/v1/orders/order/items?limit=100" => ok(json!([
                 {"id":"root","station_id":"plan","state":"in_work","title":"Example","commitment":"A plan",
-                 "blockers":[],"run":null},
+                 "blockers":[]},
                 {"id":"child","parent_id":"root","station_id":"build","state":"in_work","title":"Implement it",
-                 "blockers":[],"run":{"number":1,"session":null,"heard":null,"silences":1,
-                    "parked_since":null,
-                    "state":{"value":"crashed","run":1,"crashes":2,"reason":null,
-                        "waiting_for":null,"since":"2026-11-29T12:00:00Z"},
-                    "not_responding":{"run":1,"since":"2026-11-29T12:00:00Z","heard_at":null}}}
+                 "blockers":[]}
             ])),
+            "/rest/v1/orders/order/runs?limit=100" => ok(json!([
+                {"work_item_id":"child","number":1,"session":null,"heard":null,"silences":1,
+                 "parked_since":null,
+                 "state":{"value":"crashed","run":1,"crashes":2,"reason":null,
+                    "waiting_for":null,"since":"2026-11-29T12:00:00Z"},
+                 "not_responding":{"run":1,"since":"2026-11-29T12:00:00Z","heard_at":null}}
+            ])),
+            "/rest/v1/users/owner" => {
+                ok(json!({"id":"owner","email":"owner@example.com","role":"owner"}))
+            }
             "/rest/v1/revisions/rev/stations?limit=100" => {
                 ok(json!([{"id":"plan","name":"planner"},{"id":"build","name":"build"}]))
             }
@@ -221,20 +252,22 @@ fn shows_the_tree_and_the_latest_events() {
             ])),
             "/rest/v1/approval-requests?work_order_id=order&limit=100" => ok(json!([])),
             "/rest/v1/orders/order/history?order=desc&limit=50" => ok(json!([
-                {"kind":"ask_closed","work_item_id":"root","at":"2026-11-29T12:06:00Z",
-                 "actor":{"name":"Matara"},"detail":{"ask_id":"other","reason":"accepted"}},
-                {"kind":"ask_answered","work_item_id":"root","at":"2026-11-29T12:05:00Z",
-                 "actor":{"name":"owner@example.com"},"answer":"Configured port 42.","detail":{"ask_id":"earlier"}},
-                {"kind":"ask_asked","work_item_id":"root","at":"2026-11-29T12:04:00Z",
-                 "actor":{"name":"Planner"},"ask_text":"Use port 42.","detail":{"ask_id":"earlier"}},
-                {"kind":"approval_request_closed","work_item_id":"child","at":"2026-11-29T12:03:00Z",
-                 "actor":{"name":"build"},"detail":{"tool_name":"write_file","close_reason":"callback_lost"}},
-                {"kind":"approval_request_answered","work_item_id":"child","at":"2026-11-29T12:02:00Z",
-                 "actor":{"name":"owner@example.com"},"detail":{"tool_name":"read_file","action":"allow_for_work_item"}},
-                {"kind":"approval_request_raised","work_item_id":"child","at":"2026-11-29T12:01:00Z",
-                 "actor":{"name":"build"},"detail":{"tool_name":"read_file"}},
-                {"kind":"committed","work_item_id":"root","at":"2026-11-29T12:00:00Z",
-                 "actor":{"name":"Planner"},"from_state":"in_handoff","to_state":"in_work"}
+                {"seq":4,"kind":"ask_closed","work_item_id":"root","at":"2026-11-29T12:06:00Z",
+                 "actor":{"kind":"system","id":null},"detail":{"ask_id":"other","reason":"accepted"}},
+                {"seq":3,"kind":"ask_answered","work_item_id":"root","at":"2026-11-29T12:05:00Z",
+                 "actor":{"kind":"user","id":"owner"},"answer":"Configured port 42.","detail":{"ask_id":"earlier"}},
+                {"seq":2,"kind":"ask_asked","work_item_id":"root","at":"2026-11-29T12:04:00Z",
+                 "actor":{"kind":"station","id":"plan"},"ask_text":"Use port 42.","detail":{"ask_id":"earlier"}},
+                {"seq":1,"kind":"committed","work_item_id":"root","at":"2026-11-29T12:00:00Z",
+                 "actor":{"kind":"station","id":"plan"},"from_state":"in_handoff","to_state":"in_work"}
+            ])),
+            "/rest/v1/orders/order/approval-history?order=desc&limit=50" => ok(json!([
+                {"seq":3,"kind":"approval_request_closed","work_item_id":"child","at":"2026-11-29T12:03:00Z",
+                 "actor":{"kind":"system","id":null},"detail":{"tool_name":"write_file","close_reason":"callback_lost"}},
+                {"seq":2,"kind":"approval_request_answered","work_item_id":"child","at":"2026-11-29T12:02:00Z",
+                 "actor":{"kind":"user","id":"owner"},"detail":{"tool_name":"read_file","action":"allow_for_work_item"}},
+                {"seq":1,"kind":"approval_request_raised","work_item_id":"child","at":"2026-11-29T12:01:00Z",
+                 "actor":{"kind":"station","id":"build"},"detail":{"tool_name":"read_file"}}
             ])),
             _ => panic!("unexpected {uri}"),
         }
@@ -265,11 +298,11 @@ fn shows_the_tree_and_the_latest_events() {
         sentences,
         [
             "owner@example.com answered an Ask: Configured port 42.",
-            "Planner made an Ask about “Example”: Use port 42.",
-            "build closed an approval request for “Implement it” · write_file · callback lost.",
+            "planner made an Ask about “Example”: Use port 42.",
+            "Matara closed an approval request for “Implement it” · write_file · callback lost.",
             "owner@example.com answered an approval request for “Implement it” · read_file · Allow for this Work Item.",
             "build requested approval for “Implement it” · read_file.",
-            "Planner took on “Example”.",
+            "planner took on “Example”.",
         ]
     );
 }
@@ -278,7 +311,10 @@ fn shows_the_tree_and_the_latest_events() {
 fn lists_a_floor_newest_first_and_follows_native_pages() {
     let url = server(|method, uri, _| {
         assert_eq!(method, "GET");
-        let row = |id| json!({"id":id,"title":"Example","state":"in_work","floor_id":"floor"});
+        let row = |id| {
+            json!({"id":id,"floor_id":"floor",
+                "root_work_item":{"title":"Example","state":"in_work","blockers":[]}})
+        };
         match uri {
             "/rest/v1/floors?limit=100" => ok(json!([{"id":"floor","name":"product"}])),
             "/rest/v1/orders?order=desc&floor_id=floor&limit=100" => json_response(

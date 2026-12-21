@@ -45,14 +45,16 @@ fn uploads_folder_inputs_and_monitors_by_default() {
                 json_response(
                     StatusCode::CREATED,
                     json!({"data": {
-                        "id":"order", "state":"in_handoff"
+                        "id":"order", "root_work_item": {"state":"in_handoff"}
                     }}),
                 )
             }
             ("GET", "/rest/v1/orders/order") => ok(json!({
-                "id":"order","title":"Title","state":"in_review","root_item_id":"root",
-                "revision_id":"rev","floor_id":"floor","budget_nano":5_000_000_000i64
+                "id":"order","root_work_item_id":"root","revision_id":"rev","floor_id":"floor",
+                "root_work_item":{"id":"root","title":"Title","state":"in_review",
+                    "budget_nano":5_000_000_000i64}
             })),
+            ("GET", "/rest/v1/orders/order/runs?limit=100") => ok(json!([])),
             ("GET", "/rest/v1/items/root") => ok(json!({"id":"root","result":"Done."})),
             (
                 "GET",

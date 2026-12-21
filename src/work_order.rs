@@ -1,7 +1,10 @@
 //! A Work Order as written: a Markdown file with optional YAML front matter, or a folder holding `work-order.md`
 //! and `inputs/`.
 
-use std::path::{Path, PathBuf};
+use std::{
+    collections::HashMap,
+    path::{Path, PathBuf},
+};
 
 use reqwest::Method;
 use serde::Deserialize;
@@ -172,8 +175,13 @@ pub fn order(client: &Client, id: &str) -> Result<Value, Error> {
     Ok(response["data"].take())
 }
 
+/// The Work Order's own item: its title, state, budget and spend are the Work Order's.
+pub fn root_item(order: &Value) -> &Value {
+    &order["root_work_item"]
+}
+
 pub fn root_id(order: &Value) -> Result<&str, String> {
-    order["root_item_id"]
+    order["root_work_item_id"]
         .as_str()
         .ok_or_else(|| "Matara returned no root item id for the Work Order".to_owned())
 }
@@ -201,6 +209,7 @@ pub struct ApprovalRequest {
     pub title: String,
     pub arguments: Value,
     pub reason: Option<String>,
+    pub work_item_id: String,
     pub offered_actions: Vec<String>,
 }
 
@@ -244,6 +253,15 @@ pub fn open_asks(client: &Client, id: &str, for_me: bool) -> Result<Vec<Value>, 
         "state=open"
     };
     client.list(&format!("/orders/{}/asks?{query}", encode(id)))
+}
+
+/// The current Run of each Work Item of the Work Order that has one, by Work Item id.
+pub fn runs(client: &Client, id: &str) -> Result<HashMap<String, Value>, Error> {
+    Ok(client
+        .list(&format!("/orders/{}/runs", encode(id)))?
+        .into_iter()
+        .filter_map(|run| Some((run["work_item_id"].as_str()?.to_owned(), run)))
+        .collect())
 }
 
 /// Events of this kind for the Work Order's own item, oldest first.

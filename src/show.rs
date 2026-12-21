@@ -3,7 +3,7 @@
 //! at each poll.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     fmt::Write as _,
     io::{IsTerminal, Write},
     thread::sleep,
@@ -20,7 +20,7 @@ use crate::{
     create::{self, Sourced},
     money,
     term::printable,
-    work_order::{ApprovalRequest, open_asks, order},
+    work_order::{ApprovalRequest, open_asks, order, root_id, root_item, runs, waiting_approvals},
 };
 
 /// How often `--watch` reads the Work Order again.
@@ -83,6 +83,8 @@ fn when(v: &Value, k: &str) -> Option<DateTime<Utc>> {
 #[derive(Clone)]
 pub struct Fixed {
     pub stations: HashMap<String, String>,
+    /// Users' names by id, for the actors of the History read so far.
+    pub users: HashMap<String, String>,
     pub floor: String,
     pub revision: Option<i64>,
 }
@@ -94,29 +96,66 @@ pub struct Snapshot {
     pub items: Vec<Value>,
     pub fixed: Fixed,
     pub asks: Vec<Value>,
-    /// The latest events that matter, newest first.
+    /// The Work Items with an ApprovalRequest waiting.
+    pub approval_waiting: HashSet<String>,
+    /// The latest events that matter, newest first: the work History and the approval History together.
     pub events: Vec<Value>,
 }
 
-/// Reads the Work Order, tree, Asks and recent History. Revision metadata is fetched once.
+/// Reads the Work Order, tree, Runs, Asks, waiting ApprovalRequests and recent History. Revision metadata and the
+/// names of History's users are fetched once.
 pub fn fetch(client: &Client, id: &str, fixed: &mut Option<Fixed>) -> Result<Snapshot, Error> {
     let wo = order(client, id)?;
     let path = format!("/orders/{}", encode(id));
-    let root = text(&wo, "root_item_id");
-    let items = tree_order(client.list(&format!("{path}/items"))?, &root);
-    let fixed = fixed
-        .get_or_insert_with(|| revision_metadata(client, &wo))
-        .clone();
+    let root = root_id(&wo).map_err(Error::Unreachable)?.to_owned();
+    let mut items = tree_order(client.list(&format!("{path}/items"))?, &root);
+    let mut runs = runs(client, id)?;
+    for item in &mut items {
+        item["run"] = runs.remove(&text(item, "id")).unwrap_or(Value::Null);
+    }
     let asks = open_asks(client, id, false)?;
-    let response = client.get(&format!("{path}/history?order=desc&limit={RECENT_READ}"))?;
-    let events = response["data"].as_array().cloned().unwrap_or_default();
+    let approval_waiting = waiting_approvals(client, id)?
+        .into_iter()
+        .map(|a| a.work_item_id)
+        .collect();
+    let mut events = recent(client, &path, "history")?;
+    events.extend(recent(client, &path, "approval-history")?);
+    events.sort_by_key(|e| std::cmp::Reverse((text(e, "at"), e["seq"].as_i64())));
+    events.truncate(RECENT_READ);
+    let fixed = fixed.get_or_insert_with(|| revision_metadata(client, &wo));
+    for event in &events {
+        let actor = &event["actor"];
+        if actor["kind"] == "user"
+            && let Some(user) = actor["id"].as_str()
+            && !fixed.users.contains_key(user)
+        {
+            let name = user_name(client, user);
+            fixed.users.insert(user.to_owned(), name);
+        }
+    }
     Ok(Snapshot {
         wo,
         items,
-        fixed,
+        fixed: fixed.clone(),
         asks,
+        approval_waiting,
         events,
     })
+}
+
+fn recent(client: &Client, path: &str, history: &str) -> Result<Vec<Value>, Error> {
+    let response = client.get(&format!("{path}/{history}?order=desc&limit={RECENT_READ}"))?;
+    Ok(response["data"].as_array().cloned().unwrap_or_default())
+}
+
+/// A user's email. Matara shows a user only to Owners, Admins and that user, so for anyone else the name is the id.
+fn user_name(client: &Client, id: &str) -> String {
+    client
+        .get(&format!("/users/{}", encode(id)))
+        .ok()
+        .map(|response| shown(&response["data"], "email"))
+        .filter(|email| !email.is_empty())
+        .unwrap_or_else(|| id.to_owned())
 }
 
 pub fn station_names(client: &Client, revision_id: &str) -> HashMap<String, String> {
@@ -146,6 +185,7 @@ fn revision_metadata(client: &Client, wo: &Value) -> Fixed {
         .and_then(|r| r["number"].as_i64());
     Fixed {
         stations,
+        users: HashMap::new(),
         floor,
         revision,
     }
@@ -395,7 +435,7 @@ fn trouble_of(item: &Value, station: &str, now: DateTime<Utc>) -> Vec<Trouble> {
         let age = secs(when(blocker, "raised_at"), now)
             .map(|n| format!(", since {} ago", span(n)))
             .unwrap_or_default();
-        let setup_output = item["setup_output"]
+        let setup_output = item["run"]["setup_output"]
             .as_str()
             .filter(|tail| reason == "gave_up" && !tail.is_empty())
             .map(str::to_owned);
@@ -452,13 +492,18 @@ fn sentence(
     e: &Value,
     titles: &HashMap<String, String>,
     stations: &HashMap<String, String>,
+    users: &HashMap<String, String>,
 ) -> String {
     let actor = {
-        let a = shown(&e["actor"], "name");
-        if a.is_empty() {
-            "Someone".to_owned()
-        } else {
-            a
+        let id = text(&e["actor"], "id");
+        match text(&e["actor"], "kind").as_str() {
+            "system" => "Matara".to_owned(),
+            "user" => users.get(&id).cloned().unwrap_or(id),
+            "station" => stations
+                .get(&id)
+                .map(|name| printable(name))
+                .unwrap_or_else(|| "A Station".to_owned()),
+            _ => "Someone".to_owned(),
         }
     };
     let item = titles
@@ -586,12 +631,13 @@ pub fn approval_details(approval: &ApprovalRequest) -> String {
 pub fn analyze(s: &Snapshot, now: DateTime<Utc>) -> Report {
     let wo = &s.wo;
     let id = text(wo, "id");
+    let own = root_item(wo);
     let root = s.items.first().unwrap_or(&Value::Null);
-    let state = text(wo, "state");
-    let blocked = wo["blocked"] == true;
+    let state = text(own, "state");
+    let blocked = !open_blockers(own).is_empty();
     let only_item_blocked = s.items.len() == 1 && visibly_blocked(&state, blocked);
-    let budget = nano(wo, "budget_nano");
-    let spent = nano(wo, "spent_nano");
+    let budget = nano(own, "budget_nano");
+    let spent = nano(own, "spent_nano");
     let name_of = |sid: &str| {
         s.fixed
             .stations
@@ -620,7 +666,9 @@ pub fn analyze(s: &Snapshot, now: DateTime<Utc>) -> Report {
         let attempt = i["attempt"].as_i64().unwrap_or(1);
         let activity = if final_ || only_item_blocked {
             None
-        } else if i["approval_waiting"] != true && matches!(st.as_str(), "in_handoff" | "in_work") {
+        } else if !s.approval_waiting.contains(&text(i, "id"))
+            && matches!(st.as_str(), "in_handoff" | "in_work")
+        {
             run_words(i, now)
         } else {
             None
@@ -634,7 +682,7 @@ pub fn analyze(s: &Snapshot, now: DateTime<Utc>) -> Report {
             status: approval_wait_status(
                 &st,
                 if only_item_blocked { "blocked" } else { plain }.to_owned(),
-                i["approval_waiting"] == true,
+                s.approval_waiting.contains(&text(i, "id")),
             ),
             mark: if only_item_blocked || has_trouble && !final_ {
                 "!".to_owned()
@@ -664,12 +712,12 @@ pub fn analyze(s: &Snapshot, now: DateTime<Utc>) -> Report {
         .map(|e| Recent {
             at: text(e, "at"),
             seconds_ago: secs(when(e, "at"), now).unwrap_or(0),
-            sentence: sentence(e, &titles, &s.fixed.stations),
+            sentence: sentence(e, &titles, &s.fixed.stations, &s.fixed.users),
         })
         .collect();
 
     let waiting_ask = s.asks.iter().any(|q| q["wait"].as_bool().unwrap_or(false));
-    let approval_waiting = wo["approval_waiting"] == true;
+    let approval_waiting = !s.approval_waiting.is_empty();
     let status = match state.as_str() {
         "accepted" => "accepted: done".to_owned(),
         "cancelled" => "cancelled".to_owned(),
@@ -684,10 +732,10 @@ pub fn analyze(s: &Snapshot, now: DateTime<Utc>) -> Report {
         other => printable(other),
     };
     let status = approval_wait_status(&state, status, approval_waiting);
-    let submitted = when(wo, "created_at");
+    let submitted = when(own, "created_at");
     Report {
         id,
-        title: shown(wo, "title"),
+        title: shown(own, "title"),
         settled: matches!(state.as_str(), "accepted" | "cancelled"),
         state,
         status,
@@ -938,8 +986,9 @@ fn list_words(state: &str) -> &'static str {
 }
 
 fn list_state(order: &Value) -> Option<&str> {
-    let state = order["state"].as_str()?;
-    if visibly_blocked(state, order["blocked"] == true) {
+    let root = root_item(order);
+    let state = root["state"].as_str()?;
+    if visibly_blocked(state, !open_blockers(root).is_empty()) {
         Some("blocked")
     } else {
         Some(state)
@@ -974,10 +1023,11 @@ pub fn list(client: &Client, args: &ListArgs, output: Output) -> Result<(), Stri
             let trimmed: Vec<Value> = rows
                 .iter()
                 .map(|w| {
+                    let r = root_item(w);
                     json!({
-                        "id": w["id"], "title": w["title"], "state": list_state(w),
-                        "budget_nano": w["budget_nano"], "spent_nano": w["spent_nano"],
-                        "created_at": w["created_at"], "floor_id": w["floor_id"],
+                        "id": w["id"], "title": r["title"], "state": list_state(w),
+                        "budget_nano": r["budget_nano"], "spent_nano": r["spent_nano"],
+                        "created_at": r["created_at"], "floor_id": w["floor_id"],
                     })
                 })
                 .collect();
@@ -992,16 +1042,17 @@ pub fn list(client: &Client, args: &ListArgs, output: Output) -> Result<(), Stri
                 emit("No Work Orders.\n")?;
             }
             for w in &rows {
-                let age = secs(when(w, "created_at"), now)
+                let r = root_item(w);
+                let age = secs(when(r, "created_at"), now)
                     .map(|n| format!("{} ago", span(n)))
                     .unwrap_or_default();
                 emit(&format!(
                     "{:<17}  {:>8} of {:<8}  {:<15}  {}  {}\n",
                     list_words(list_state(w).unwrap_or_default()),
-                    money::dollars_and_cents(nano(w, "spent_nano")),
-                    money::dollars_and_cents(nano(w, "budget_nano")),
+                    money::dollars_and_cents(nano(r, "spent_nano")),
+                    money::dollars_and_cents(nano(r, "budget_nano")),
                     age,
-                    short(&shown(w, "title"), 60),
+                    short(&shown(r, "title"), 60),
                     shown(w, "id"),
                 ))?;
             }
@@ -1087,7 +1138,7 @@ mod tests {
             blocker("crashes", "2026-11-28T12:00:00Z"),
             cleared
         ]);
-        i["setup_output"] = json!("boom");
+        i["run"]["setup_output"] = json!("boom");
         let t = trouble_of(&i, "builder", now());
         assert_eq!(t.len(), 2, "{t:?}");
         assert_eq!(
@@ -1180,11 +1231,12 @@ mod tests {
 
     fn sentence_of(mut event: Value) -> String {
         event["work_item_id"] = json!("i1");
-        event["actor"] = json!({"name": "Ada"});
+        event["actor"] = json!({"kind": "user", "id": "u1"});
         sentence(
             &event,
             &HashMap::from([("i1".to_owned(), "Build it".to_owned())]),
             &HashMap::new(),
+            &HashMap::from([("u1".to_owned(), "Ada".to_owned())]),
         )
     }
 

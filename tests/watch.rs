@@ -31,9 +31,10 @@ fn answer_from_watch(conflict: bool) {
         let done = state.load(Ordering::Relaxed);
         match (method, uri) {
             ("GET", "/rest/v1/orders/order") => ok(json!({
-                "id":"order","root_item_id":"root","title":"Example","revision_id":"rev","floor_id":"floor",
-                "state": if done { "in_review" } else { "in_work" },
-                "spent_nano":1_000_000_000i64,"budget_nano":5_000_000_000i64,
+                "id":"order","root_work_item_id":"root","revision_id":"rev","floor_id":"floor",
+                "root_work_item":{"id":"root","title":"Example",
+                    "state": if done { "in_review" } else { "in_work" },
+                    "spent_nano":1_000_000_000i64,"budget_nano":5_000_000_000i64},
                 "submitted_by":{"kind":"user","id":"owner"}
             })),
             ("GET", "/rest/v1/items/root") => ok(if done {
@@ -125,7 +126,8 @@ fn shows_the_root_push_back_and_stops() {
         assert_eq!(method, "GET");
         match uri {
             "/rest/v1/orders/order" => ok(json!({
-                "id":"order","root_item_id":"root","state":"pushed_back","title":"Example","revision_id":"rev"
+                "id":"order","root_work_item_id":"root","revision_id":"rev",
+                "root_work_item":{"id":"root","state":"pushed_back","title":"Example"}
             })),
             "/rest/v1/items/root" => ok(json!({"id":"root","push_back_count":2})),
             "/rest/v1/orders/order/asks?state=open&addressed_to=me&limit=100"
@@ -176,7 +178,7 @@ fn answers_the_displayed_approval_while_paused_or_blocked() {
             3 => "accepted",
             _ => "in_work",
         };
-        let mut root = json!({"id":"root","state":state,"approval_waiting":phase < 3});
+        let mut root = json!({"id":"root","state":state,"title":"Example"});
         if matches!(phase, 1 | 2) {
             root["blockers"] = json!([{"id": "blk_01jd0000000000000000000000", "item_id": "root",
                 "reason": "crashes", "detail": "Runner paused", "raised_by": "runtime",
@@ -184,7 +186,7 @@ fn answers_the_displayed_approval_while_paused_or_blocked() {
         }
         let row = |id| {
             json!({
-                "id":id,"station_name":"build","tool_name":"mcp__fixture__record","title":"Record",
+                "id":id,"work_item_id":"root","station_name":"build","tool_name":"mcp__fixture__record","title":"Record",
                 "arguments":serde_json::from_str::<Value>(
                 r#"{"items":[{"label":"full nested argument","code":"\u009b","number":123456789012345678901}]}"#
             ).unwrap(),
@@ -193,13 +195,12 @@ fn answers_the_displayed_approval_while_paused_or_blocked() {
         };
         match (method, uri) {
             ("GET", "/rest/v1/orders/order") => ok(json!({
-                "id":"order","root_item_id":"root","title":"Example","revision_id":"rev","floor_id":"floor",
-                "state": state,
-                "blocked": matches!(phase, 1 | 2),
-                "approval_waiting": phase < 3
+                "id":"order","root_work_item_id":"root","revision_id":"rev","floor_id":"floor",
+                "root_work_item": root
             })),
             ("GET", "/rest/v1/items/root") => ok(root),
             ("GET", "/rest/v1/orders/order/items?limit=100") => ok(json!([root])),
+            ("GET", "/rest/v1/orders/order/runs?limit=100") => ok(json!([])),
             (
                 "GET",
                 "/rest/v1/orders/order/asks?state=open&addressed_to=me&limit=100"
@@ -208,7 +209,12 @@ fn answers_the_displayed_approval_while_paused_or_blocked() {
                 | "/rest/v1/floors?limit=100"
                 | "/rest/v1/floors/floor/revisions?limit=100",
             ) => ok(json!([])),
-            ("GET", path) if path.starts_with("/rest/v1/orders/order/history?") => ok(json!([])),
+            ("GET", path)
+                if path.starts_with("/rest/v1/orders/order/history?")
+                    || path.starts_with("/rest/v1/orders/order/approval-history?") =>
+            {
+                ok(json!([]))
+            }
             ("GET", "/rest/v1/approval-requests?work_order_id=order&limit=100") => match phase {
                 0 => json_response(
                     StatusCode::OK,
@@ -330,19 +336,20 @@ fn stops_at_an_open_root_blocker_with_its_setup_output_and_retry_command() {
         assert_eq!(method, "GET");
         match uri {
             "/rest/v1/orders/order" => ok(json!({
-                "id":"order","root_item_id":"root","state":"in_handoff","title":"Example",
-                "revision_id":"rev","blocked":true
+                "id":"order","root_work_item_id":"root","revision_id":"rev",
+                "root_work_item":{"id":"root","state":"in_handoff","title":"Example"}
             })),
-            "/rest/v1/items/root" => ok(
-                json!({"id":"root","setup_output":"config missing","run":null,
+            "/rest/v1/items/root/run" => ok(json!({
+                "work_item_id":"root","number":1,"setup_output":"config missing"
+            })),
+            "/rest/v1/items/root" => ok(json!({"id":"root",
                 "blockers":[
                     {"id":"blk_01jd0000000000000000000000","item_id":"root","reason":"gave_up",
                         "detail":"setup failed (exit 17)","raised_by":"runtime",
                         "raised_at":"2026-11-29T12:00:00Z","cleared_at":null},
                     {"id":"blk_01jd0000000000000000000001","item_id":"root","reason":"crashes",
                         "detail":null,"raised_by":"runtime",
-                        "raised_at":"2026-11-29T12:01:00Z","cleared_at":null}]}),
-            ),
+                        "raised_at":"2026-11-29T12:01:00Z","cleared_at":null}]})),
             "/rest/v1/orders/order/asks?state=open&addressed_to=me&limit=100"
             | "/rest/v1/revisions/rev/stations?limit=100"
             | "/rest/v1/approval-requests?work_order_id=order&limit=100" => ok(json!([])),
