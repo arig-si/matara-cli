@@ -73,6 +73,13 @@ fn digest(data: &[u8]) -> String {
 }
 
 impl Fake {
+    fn stations_named(&self, name: &str) -> &Value {
+        self.stations
+            .values()
+            .find(|station| station["name"] == name)
+            .unwrap()
+    }
+
     fn id(&mut self) -> String {
         self.next += 1;
         format!("01900000-0000-7000-8000-{:012x}", self.next)
@@ -501,6 +508,12 @@ top_group:
       root_station: tester
       stations:
         - name: tester
+          worker:
+            llm:
+              harness:
+                claude-code: {model: claude-sonnet-5-5}
+              workbench:
+                requires: {gpu: nvidia}
 ";
 
 /// A Floor folder with a Skill holding an executable script and a link.
@@ -575,6 +588,10 @@ fn loads_into_a_fresh_matara_and_exports_the_same_floor() {
         "root_station: manager",
         "secret: crm-token",
         "X-Tenant: acme",
+        "worker:",
+        "claude-code:",
+        "model: claude-sonnet-5-5",
+        "gpu: nvidia",
     ] {
         assert!(yaml.contains(key), "{yaml}");
     }
@@ -582,6 +599,15 @@ fn loads_into_a_fresh_matara_and_exports_the_same_floor() {
         assert!(!yaml.contains(removed), "{yaml}");
     }
     assert_eq!(yaml.matches("mcp_servers:").count(), 1);
+    assert_eq!(yaml.matches("worker:").count(), 1, "{yaml}");
+    assert_eq!(
+        state.lock().unwrap().stations_named("tester")["worker"]["llm"]["workbench"]["requires"]["gpu"],
+        "nvidia"
+    );
+    assert_eq!(
+        state.lock().unwrap().stations_named("build")["worker"]["llm"]["harness"],
+        json!({"ducktory": {}})
+    );
     assert!(out.join("skills/house-rules/empty/child").is_dir());
     for path in [
         "stations/manager/job.md",
@@ -1010,6 +1036,79 @@ fn extensions_and_setup_round_trip_then_clear_in_a_remote_fork() {
     success(load(&fresh_url, &remote_out, &[]));
     for station in fresh_state.lock().unwrap().stations.values() {
         assert!(station.get("extensions").is_none() && station.get("setup").is_none());
+    }
+}
+
+#[test]
+fn rejects_an_invalid_worker_before_connecting() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = floor_folder(dir.path());
+    for worker in [
+        "worker: {human: {}}",
+        "worker: {llm: {harness: {}}}",
+        "worker: {llm: {harness: {codex: {}, claude-code: {}}}}",
+        "worker: {llm: {harness: {Codex: {}}}}",
+        "worker: {llm: {harness: {codex: 1}}}",
+        "worker: {llm: {harness: {codex: {}}, workbench: {requires: {gpu: [a]}}}}",
+        "worker: {llm: {harness: {codex: {}}, workbench: {requires: {}, extra: 1}}}",
+    ] {
+        let yaml = FLOOR_YAML.replace(
+            "        - name: tester\n          worker:\n            llm:\n              harness:\n                claude-code: {model: claude-sonnet-5-5}\n              workbench:\n                requires: {gpu: nvidia}\n",
+            &format!("        - name: tester\n          {worker}\n"),
+        );
+        assert_ne!(yaml, FLOOR_YAML);
+        put_file(&root, "floor.yaml", &yaml);
+        let out = load("unusable-address", &root, &[]);
+        let error = stderr(&out);
+        assert!(
+            !out.status.success() && error.contains("worker"),
+            "{worker}: {error}"
+        );
+    }
+}
+
+#[test]
+fn a_spelled_out_default_worker_loads_and_a_removed_worker_resets_the_station() {
+    let (url, state) = serve();
+    let dir = tempfile::tempdir().unwrap();
+    let root = floor_folder(dir.path());
+    success(load(&url, &root, &[]));
+    let spelled = FLOOR_YAML.replace(
+        "          worker:\n            llm:\n              harness:\n                claude-code: {model: claude-sonnet-5-5}\n              workbench:\n                requires: {gpu: nvidia}\n",
+        "          worker: {llm: {harness: {ducktory: {}}, workbench: {requires: {}}}}\n",
+    );
+    assert_ne!(spelled, FLOOR_YAML);
+    put_file(&root, "floor.yaml", &spelled);
+    let second = success(load(&url, &root, &["--make-default"]));
+    let fake = state.lock().unwrap();
+    let tester = fake
+        .stations
+        .values()
+        .find(|s| s["name"] == "tester" && s["revision_id"] == second["revision_id"])
+        .unwrap();
+    assert_eq!(
+        tester["worker"],
+        json!({"llm": {"harness": {"ducktory": {}}}})
+    );
+}
+
+#[test]
+fn rejects_an_empty_label_name_and_too_many_labels_before_connecting() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = floor_folder(dir.path());
+    let many = (0..51)
+        .map(|n| format!("l{n}: x"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    for requires in ["{\"\": x}".to_owned(), format!("{{{many}}}")] {
+        let yaml = FLOOR_YAML.replace("{gpu: nvidia}", &requires);
+        put_file(&root, "floor.yaml", &yaml);
+        let out = load("unusable-address", &root, &[]);
+        let error = stderr(&out);
+        assert!(
+            !out.status.success() && error.contains("requires"),
+            "{error}"
+        );
     }
 }
 
