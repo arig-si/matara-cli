@@ -4,7 +4,6 @@ mod api;
 mod archive;
 mod cli;
 mod config;
-mod config_migration;
 mod create;
 mod extension;
 mod floor;
@@ -14,7 +13,6 @@ mod inputs;
 mod money;
 mod review;
 mod show;
-mod stack;
 mod term;
 mod watch;
 mod work_order;
@@ -25,7 +23,6 @@ use clap::{CommandFactory, FromArgMatches, error::ErrorKind, parser::ValueSource
 use serde_json::{Value, json};
 
 use cli::{Cli, Command, Connection, FloorCommand, WorkOrderCommand};
-use stack::DockerCommand;
 
 fn main() -> ExitCode {
     let matches = match Cli::command().try_get_matches() {
@@ -54,16 +51,11 @@ fn main() -> ExitCode {
     let output = match &cli.command {
         Command::WorkOrder {
             command: WorkOrderCommand::Show(_) | WorkOrderCommand::List(_),
-        }
-        | Command::Docker {
-            command: DockerCommand::Status(_),
         } if leaf.value_source("output") == Some(ValueSource::DefaultValue) => cli::Output::Text,
         _ => cli.output,
     };
-    match &cli.command {
-        Command::Docker { command } => return report(stack::run(command, output)),
-        Command::Use { name } => return report(use_target(name)),
-        _ => {}
+    if let Command::Use { name } = &cli.command {
+        return report(use_target(name));
     }
     let from_env = |id: &str| leaf.value_source(id) == Some(ValueSource::EnvVariable);
 
@@ -100,7 +92,7 @@ fn main() -> ExitCode {
             }
             Command::Extension { command } => return extension::run(&client, command, output),
             Command::WorkOrder { command } => command,
-            Command::Docker { .. } | Command::Use { .. } => unreachable!("run above"),
+            Command::Use { .. } => unreachable!("run above"),
         };
         match command {
             WorkOrderCommand::Create(args) => {
@@ -301,16 +293,7 @@ fn connect(c: &Connection, from_env: impl Fn(&str) -> bool) -> Result<api::Clien
         .ok_or(
             "no Matara address: pass --url, e.g. --url https://matara.example.com, or set MATARA_URL",
         )?;
-    let key = config::target_key(url);
-    let docker = saved.targets.get(config::DOCKER_TARGET);
-    let base = if docker.is_some_and(|t| config::target_key(&t.url) == key)
-        && key.starts_with("http://")
-    {
-        // Older stacks may still have their former HTTP address saved here.
-        format!("{key}/rest/v1")
-    } else {
-        api::rest_base(url).map_err(|e| format!("--url or MATARA_URL: {e}"))?
-    };
+    let base = api::rest_base(url).map_err(|e| format!("--url or MATARA_URL: {e}"))?;
     let token = match (&c.token, &c.token_file) {
         (Some(_), Some(_)) if !from_env("token") => {
             return Err("give the token once: --token or --token-file, not both".to_owned());

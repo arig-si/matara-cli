@@ -44,7 +44,7 @@ pub struct Connection {
     )]
     pub url: Option<String>,
 
-    /// A saved target to use for this command only, e.g. docker
+    /// A saved target to use for this command only, e.g. production
     #[arg(
         long,
         value_name = "NAME",
@@ -80,15 +80,9 @@ pub enum Output {
 pub enum Command {
     /// Choose the saved target used when no --url is given
     Use {
-        /// A target's name in the config file, e.g. docker
+        /// A target's name in the config file, e.g. production
         #[arg(value_name = "TARGET")]
         name: String,
-    },
-    /// A complete Matara on this machine's Docker
-    #[command(subcommand_required = true)]
-    Docker {
-        #[command(subcommand)]
-        command: crate::stack::DockerCommand,
     },
     /// Work Orders
     #[command(name = "wo", visible_alias = "work-order", subcommand_required = true)]
