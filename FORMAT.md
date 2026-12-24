@@ -12,7 +12,7 @@ A Floor folder describes one Revision. Use `matara floor load <folder>` to load 
 
 `floor.yaml` is required. A Station's optional prompt and job go in its own folder as UTF-8 text. Matara keeps their contents byte for byte, including a trailing newline. A Skill is an entire folder with a regular `SKILL.md` at its top. The CLI ignores `.DS_Store` and `._*` entries.
 
-The CLI rejects unknown keys in `floor.yaml`. The harness interprets the contents of `harness_settings`. Matara validates domain rules such as field lengths, handoff rounds, and profile recommendations when the CLI applies the Revision.
+The CLI rejects unknown keys in `floor.yaml`. Matara validates domain rules such as field lengths and handoff rounds when the CLI applies the Revision.
 
 A Key starts with a lowercase ASCII letter and contains only lowercase ASCII letters, digits and hyphens, up to 64 characters.
 
@@ -78,9 +78,8 @@ A Root Station sends to the other Stations in its own group and the Root Station
 | `position` | nonnegative integer | Order in the group, then by name. Defaults to 0. |
 | `title` | string | Optional display name, up to 200 characters. |
 | `worker` | map | How the Station's work is done. Optional; without it the Station runs the Ducktory Harness. See Worker below. |
-| `profiles` | list of profiles | Run profiles in order. A non-empty list has exactly one recommended profile. |
 | `skills` | list of Keys | Names of Skill folders in the Revision. At most 100 distinct names. |
-| `mcp_servers` | list of HTTP MCP servers | Shared by the Station's Codex and Claude Code profiles. Defaults to an empty list. |
+| `mcp_servers` | list of HTTP MCP servers | Defaults to an empty list. |
 | `extensions` | map of Extension identifiers to objects | Opaque Station data passed to each named Extension. Defaults to an empty map. |
 | `setup` | string or null | Shell script run before the Station's local harness starts. A null or omitted value means no script. An empty string declares a no-op script. |
 
@@ -106,19 +105,6 @@ worker:
 
 Loading replaces a Station's `worker` whole: leaving out `workbench`, or `worker`, clears what the base Revision declared. A Station without `worker` runs the Ducktory Harness with no settings and no requirements. `matara floor export` omits a `worker` that says exactly that, and a `worker` you spell out as the default loads without a difference.
 
-## Profiles
-
-| Key | Type | Meaning |
-|---|---|---|
-| `name` | Key | Required and unique in this Station. |
-| `harness` | string | Required, up to 64 characters. The runner supports `codex`, `claude-code` (also `claude_code`), and `remote-acp`. |
-| `harness_settings` | object | Settings interpreted by the harness. Defaults to `{}`, up to 64 KiB as JSON. Codex accepts `fast` and `mcp_approvals`. Claude Code accepts `settings_json` and `subagents`. |
-| `model` | string | Required model name, up to 200 characters. |
-| `effort` | string | Optional effort level, up to 32 characters. |
-| `when` | string | Required guidance for the Station choosing the profile, up to 500 characters. |
-| `cost_hint` | string | Optional cost guidance, up to 200 characters. |
-| `recommended` | boolean | Used when nobody specifies a profile. Defaults to false. |
-
 ## Extensions and Station setup
 
 An Extension identifier is a lowercase reverse-domain name such as `com.example.tickets`. Use at least two dot-separated labels of 1 to 63 ASCII characters, with at most 253 bytes total. Each label starts and ends with a lowercase letter or digit and can contain hyphens inside it.
@@ -142,7 +128,7 @@ In a Station entry under `stations`, add these fields.
     printf 'TICKETS_SESSION_FILE=%s\n' "$HOME/.config/tickets/session.json" >> "$MATARA_ENV_FILE"
 ```
 
-Both fields work with Codex and Claude Code. The setup script can write `NAME=value` assignments to `MATARA_ENV_FILE` to pass variables to the harness and its shell. Omit both keys entirely when any profile uses `remote-acp`, including when the map would be empty or the script null. On load, dropping fields from a Station clears declarations inherited from the base Revision. On a local Station, `extensions: {}` and `setup: null` also clear them.
+Both fields work with Codex and Claude Code. The setup script can write `NAME=value` assignments to `MATARA_ENV_FILE` to pass variables to the harness and its shell. On load, dropping fields from a Station clears declarations inherited from the base Revision. On a local Station, `extensions: {}` and `setup: null` also clear them.
 
 A Floor can load before its Extensions are registered. Use `matara floor extension status FLOOR [--revision ID]` to see registered and missing identifiers. Matara refuses Work Order submission if the selected Revision names a missing Extension. See the registry commands and setup environment in the CLI README. [README.md](README.md#register-an-extension-and-set-up-a-station)
 
@@ -151,8 +137,6 @@ A Floor can load before its Extensions are registered. Use `matara floor extensi
 Each `mcp_servers` entry has a `name`, a `url`, and optional `headers`. The name is a Key, unique in the Station. The name `matara` is reserved. Use an absolute HTTP or HTTPS URL with a host and optional path and query. Userinfo and fragments are invalid. Server order follows the list.
 
 Header names are case-insensitive HTTP field names. Proxy-controlled fields such as `Host`, `Content-Length`, `Connection`, `Mcp-Session-Id` and `MCP-Protocol-Version` are reserved. Each header value is a literal string or a mapping with one `secret` Key. A secret holds the entire header value. Literal header values and stored secrets use ASCII. Control characters and leading or trailing spaces or tabs are invalid. An internal tab is allowed. The `headers` map defaults to empty.
-
-Codex and Claude Code (`claude_code` or `claude-code`) support these declarations. Omit `mcp_servers` altogether on a Station with any `remote-acp` profile. A Codex profile can put per-server approvals under `harness_settings.mcp_approvals`, keyed by a declared server name. Set `default_tools_approval_mode` on the server or `tools.TOOL.approval_mode` on a specific tool. Native modes are `auto`, `writes`, `prompt` and `approve`. Matara's built-in server is always allowed.
 
 Save this as `floors/crm/floor.yaml`.
 
@@ -169,16 +153,6 @@ top_group:
           headers:
             Authorization: { secret: crm-token }
             X-Tenant: acme
-      profiles:
-        - name: codex
-          harness: codex
-          model: gpt-6.2-sol
-          when: Use Codex
-          recommended: true
-        - name: claude
-          harness: claude_code
-          model: claude-sonnet-4-6
-          when: Use Claude Code
 ```
 
 Run the CRM MCP server at an address Matara can reach.
@@ -191,8 +165,7 @@ matara floor secret status CRM -o text
 matara floor secret set CRM crm-token --file ./crm-header.txt
 matara floor secret list CRM -o text
 matara floor secret status CRM -o text
-matara wo create crm-check.md --floor CRM --profile codex --budget 2.00 --yes
-matara wo create crm-check.md --floor CRM --profile claude --budget 2.00 --yes
+matara wo create crm-check.md --floor CRM --budget 2.00 --yes
 matara floor export CRM --out floors/crm-exported
 matara floor secret delete CRM crm-token
 matara floor secret status CRM -o text

@@ -35,7 +35,6 @@ pub struct Plan {
     pub customer: Option<Sourced>,
     pub acceptance: Option<Sourced>,
     pub due: Option<Sourced>,
-    pub profile: Option<Sourced>,
     pub request: String,
     pub input_paths: Vec<PathBuf>,
     pub inputs_from: String,
@@ -121,7 +120,6 @@ pub fn resolve(args: &CreateArgs, floor_from_env: bool, src: &Source) -> Result<
         customer: flag(&args.customer, "--customer").or_else(|| front(&f.customer, "customer")),
         acceptance: front(&f.acceptance, "acceptance"),
         due,
-        profile: flag(&args.profile, "--profile").or_else(|| front(&f.profile, "profile")),
         request: src.body.clone(),
         input_paths,
         inputs_from,
@@ -192,7 +190,6 @@ pub fn run(args: &CreateArgs, plan: &Plan, client: &Client, output: Output) -> R
                         "/budget_nano" => plan.budget_from.as_str(),
                         "/customer_id" | "/customer_email" => plan.customer.as_ref().map_or("--customer", |c| &c.from),
                         "/due_on" => plan.due.as_ref().map_or("--due", |d| &d.from),
-                        "/profile" => plan.profile.as_ref().map_or("--profile", |p| &p.from),
                         "/attachments" => plan.inputs_from.as_str(),
                         _ => field.as_str(),
                     };
@@ -313,9 +310,6 @@ fn submit_body(plan: &Plan, floor: &Floor, inputs: &[Input]) -> Value {
     if let Some(d) = &plan.due {
         b.insert("due_on".into(), json!(d.value));
     }
-    if let Some(p) = &plan.profile {
-        b.insert("profile".into(), json!(p.value));
-    }
     if !inputs.is_empty() {
         let a: Vec<Value> = inputs
             .iter()
@@ -344,9 +338,6 @@ fn summary(plan: &Plan, floor: &Floor, inputs: &[Input]) -> String {
     );
     if let Some(d) = &plan.due {
         row("Due", &d.value);
-    }
-    if let Some(p) = &plan.profile {
-        row("Profile", &p.value);
     }
     row(
         "Request",
@@ -474,7 +465,6 @@ mod tests {
             title: None,
             customer: None,
             due: None,
-            profile: None,
             dry_run: false,
             yes: false,
             detach: false,
@@ -500,7 +490,6 @@ mod tests {
             customer: Some("front@example.com".into()),
             acceptance: Some("It works".into()),
             due: Some("2026-12-01".into()),
-            profile: Some("front-profile".into()),
         }
     }
 
@@ -512,7 +501,6 @@ mod tests {
             a.budget = Some("12.50".into());
             a.customer = Some("flag@example.com".into());
             a.due = Some("2027-01-02".into());
-            a.profile = Some("flag-profile".into());
             a.inputs = vec!["extra.txt".into()];
         });
         let p = resolve(&a, false, &source(full_front(), "# Heading\nBody\n")).unwrap();
@@ -530,7 +518,6 @@ mod tests {
         );
         assert_eq!(p.customer.unwrap().value, "flag@example.com");
         assert_eq!(p.due.unwrap().value, "2027-01-02");
-        assert_eq!(p.profile.unwrap().value, "flag-profile");
         assert_eq!(p.input_paths, [PathBuf::from("extra.txt")]);
         assert_eq!(p.acceptance.unwrap().value, "It works");
     }

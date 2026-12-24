@@ -28,10 +28,9 @@ pub struct FrontMatter {
     pub customer: Option<String>,
     pub acceptance: Option<String>,
     pub due: Option<String>,
-    pub profile: Option<String>,
 }
 
-pub const FRONT_MATTER_KEYS: &str = "floor, title, budget, customer, acceptance, due, profile";
+pub const FRONT_MATTER_KEYS: &str = "floor, title, budget, customer, acceptance, due";
 
 #[derive(Debug)]
 pub struct Source {

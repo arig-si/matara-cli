@@ -575,10 +575,6 @@ fn sentence(
         ),
         "approval_untranslatable" => approval("made an untranslatable approval request for", ""),
         "budget_changed" => format!("{actor} changed the budget of {item}."),
-        "profile_changed" => match first("profile") {
-            profile if profile.is_empty() => format!("{actor} changed the Profile of {item}."),
-            profile => format!("{actor} changed the Profile of {item} to {profile}."),
-        },
         "repository_created" => {
             format!(
                 "{actor} created the repository {} for {item}.",
@@ -1255,7 +1251,6 @@ mod tests {
             "paused",
             "resumed",
             "budget_changed",
-            "profile_changed",
             "ask_asked",
             "ask_answered",
             "ask_closed",
@@ -1301,10 +1296,6 @@ mod tests {
         assert_eq!(
             said("ask_closed", json!({"reason": "cancelled"})),
             "An Ask about “Build it” was closed: the item was cancelled."
-        );
-        assert_eq!(
-            said("profile_changed", json!({"profile": "large"})),
-            "Ada changed the Profile of “Build it” to large."
         );
         assert_eq!(
             said("repository_created", json!({"name": "site"})),

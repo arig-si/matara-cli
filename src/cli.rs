@@ -217,7 +217,7 @@ Example:
 
 const EXPORT_HELP: &str = "\
 Writes `floor.yaml`, `stations/<name>/prompt.md` and `job.md`, and `skills/<name>/`, in the form `matara floor load`
-reads. Values under `env` in a profile's harness settings may be secrets, and are written as they are in Matara;
+reads. Values under `env` in a Station's harness settings may be secrets, and are written as they are in Matara;
 check them before sharing the folder.
 
 Example:
@@ -539,10 +539,6 @@ pub struct CreateArgs {
     /// Due date, or `due:` in the front matter
     #[arg(long, value_name = "YYYY-MM-DD")]
     pub due: Option<String>,
-
-    /// Run profile of the Floor's Root Station, or `profile:` [default: its recommended one]
-    #[arg(long, value_name = "PROFILE")]
-    pub profile: Option<String>,
 
     /// Show what would be sent, and stop
     #[arg(long)]
