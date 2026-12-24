@@ -6,7 +6,7 @@ All notable changes to matara-cli are listed here. The format follows [Keep a Ch
 
 ### Removed
 
-- Profiles: the `profiles` key of a Station in `floor.yaml`, `matara wo create --profile` and the `profile` front matter key. A Floor file or Work Order that still has them is refused. (#PRNUM)
+- Profiles: the `profiles` key of a Station in `floor.yaml`, `matara wo create --profile` and the `profile` front matter key. A Floor file or Work Order that still has them is refused. (#33)
 
 ### Changed
 
