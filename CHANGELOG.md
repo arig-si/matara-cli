@@ -6,6 +6,7 @@ All notable changes to matara-cli are listed here. The format follows [Keep a Ch
 
 ### Changed
 
+- `matara extension register` takes the `ws://` or `wss://` URL Matara connects to instead of an HTTP address, and the Extension commands show it. `matara docker up` and `matara docker extension enable` register the GitHub Extension that way. It needs a Matara and a GitHub Extension that speak Extension protocol version 1. (#31)
 - `matara wo accept`, `reject`, `amend`, `cancel`, `retry` and `budget` call Matara's per-command Work Item routes such as `/rest/v1/items/{id}/cancel`, which replace `/actions/{action}`. They need a Matara that has the new routes. (#26)
 
 ### Fixed
@@ -17,6 +18,7 @@ All notable changes to matara-cli are listed here. The format follows [Keep a Ch
 
 ### Added
 
+- `matara extension enable` and `disable` turn a registered Extension on and off without removing it, and the Extension commands show whether it is enabled. (#31)
 - A Station in `floor.yaml` can declare its `worker`: the Harness it runs and the labels its Workbench requires. `matara floor load`, `export` and the diff handle it, and `FORMAT.md` describes it. It needs a Matara that stores `worker`. (#28)
 - Every commit on `main` publishes the three release tarballs at `ghcr.io/arig-si/matara-cli:<commit SHA>`, for anyone to download with `oras pull`. Such a build reports a version like `0.3.0-dev.abc1234`. (#15)
 - `matara docker status --output json` prints the stack's name, address, services and whether it is `running`, with its Extensions, external model proxy and provider sign-ins, for programs to read. Without `--output`, status prints text as before. (#14)

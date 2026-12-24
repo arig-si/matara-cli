@@ -135,11 +135,22 @@ pub enum ExtensionCommand {
     Register {
         #[arg(value_name = "IDENTIFIER")]
         identifier: String,
-        #[arg(value_name = "ADDRESS")]
-        address: String,
+        /// The ws:// or wss:// URL Matara connects to
+        #[arg(value_name = "WEBSOCKET_URL")]
+        websocket_url: String,
     },
     /// List registered Extensions
     List,
+    /// Turn a registered Extension on, keeping its key and URL
+    Enable {
+        #[arg(value_name = "IDENTIFIER")]
+        identifier: String,
+    },
+    /// Turn a registered Extension off without removing it
+    Disable {
+        #[arg(value_name = "IDENTIFIER")]
+        identifier: String,
+    },
     /// Remove a registered Extension
     Remove {
         #[arg(value_name = "IDENTIFIER")]

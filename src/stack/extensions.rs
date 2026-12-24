@@ -57,8 +57,8 @@ impl Entry {
         format!("extension-{}", self.name)
     }
 
-    fn address(&self) -> String {
-        format!("http://{}:8080", self.service())
+    fn websocket_url(&self) -> String {
+        format!("ws://{}:8080/matara", self.service())
     }
 
     fn state_path(&self, dir: &Path) -> PathBuf {
@@ -115,11 +115,13 @@ struct SavedRegistration {
 
 impl State {
     fn matches(&self, row: &Metadata, entry: &Entry) -> bool {
-        row.address == entry.address()
-            && self
-                .registration
-                .as_ref()
-                .is_some_and(|saved| saved.registered_at == row.registered_at)
+        row.websocket_url == entry.websocket_url() && self.saved(row)
+    }
+
+    fn saved(&self, row: &Metadata) -> bool {
+        self.registration
+            .as_ref()
+            .is_some_and(|saved| saved.registered_at == row.registered_at)
     }
 }
 
@@ -314,18 +316,24 @@ fn enable(
     dir: &Path,
     compose: &Compose,
     client: &Client,
-    show_link: bool,
+    requested: bool,
     image: Option<&str>,
 ) -> Result<(), String> {
     let rows = extension::registrations(client)?;
     let row = entry.registration(&rows);
-    let address = entry.address();
-    if row.is_some_and(|row| row.address != address) {
+    let websocket_url = entry.websocket_url();
+    // Matara leaves the URL empty for a registration made before it connected to Extensions.
+    let foreign = |row: &Metadata| {
+        row.websocket_url != websocket_url
+            && !(row.websocket_url.is_empty() && state.as_ref().is_some_and(|s| s.saved(row)))
+    };
+    if row.is_some_and(foreign) {
         return Err(format!(
-            "Extension {} already has a registration with a different address",
+            "Extension {} already has a registration with a different WebSocket URL",
             entry.identifier
         ));
     }
+    let turned_off = row.is_some_and(|row| !row.enabled);
 
     let service = entry.service();
     let mut state = match state {
@@ -349,12 +357,15 @@ fn enable(
     // saved timestamp will not match, so the next attempt can safely issue a new key.
     entry.save(dir, &state)?;
     if !row.is_some_and(|row| state.matches(row, entry)) {
-        let registration = extension::register(client, entry.identifier, &address)?;
+        let keep_off = (turned_off && !requested).then_some(false);
+        let registration = extension::register(client, entry.identifier, &websocket_url, keep_off)?;
         state.registration = Some(SavedRegistration {
             registered_at: registration.metadata.registered_at,
             key: registration.key,
         });
         entry.save(dir, &state)?;
+    } else if turned_off && requested {
+        extension::set_enabled(client, entry.identifier, true)?;
     }
     let key = &state
         .registration
@@ -373,7 +384,7 @@ fn enable(
             ("MATARA_LOCAL_EXTENSION_PORT", &port),
         ],
     )?;
-    if show_link {
+    if requested {
         println!(
             "Extension {} owner page: {url}/#key={}",
             entry.name, state.owner_key
@@ -389,15 +400,16 @@ fn disable(
     compose: &Compose,
     client: &Client,
 ) -> Result<(), String> {
-    if let Some(mut state) = state {
+    let mut state = state;
+    if let Some(state) = &mut state {
         state.enabled = false;
-        entry.save(dir, &state)?;
+        entry.save(dir, state)?;
     }
     let rows = extension::registrations(client)?;
-    if entry
-        .registration(&rows)
-        .is_some_and(|row| row.address == entry.address())
-    {
+    if entry.registration(&rows).is_some_and(|row| {
+        row.websocket_url == entry.websocket_url()
+            || row.websocket_url.is_empty() && state.as_ref().is_some_and(|s| s.saved(row))
+    }) {
         extension::remove_if_present(client, entry.identifier)?;
     }
     let service = entry.service();
@@ -455,18 +467,15 @@ pub(super) fn status(
                     registry_client(dir, url).and_then(|client| extension::registrations(&client))
                 });
                 match rows {
-                    Ok(rows)
-                        if entry
-                            .registration(rows)
-                            .is_some_and(|row| state.matches(row, entry)) =>
+                    Ok(rows) => match entry
+                        .registration(rows)
+                        .filter(|row| state.matches(row, entry))
                     {
-                        if running {
-                            "enabled"
-                        } else {
-                            "incomplete (container stopped)"
-                        }
-                    }
-                    Ok(_) => "incomplete (registration missing or changed)",
+                        Some(_) if !running => "incomplete (container stopped)",
+                        Some(row) if !row.enabled => "disabled in Matara",
+                        Some(_) => "enabled",
+                        None => "incomplete (registration missing or changed)",
+                    },
                     Err(_) => "configured (registration unavailable)",
                 }
             }

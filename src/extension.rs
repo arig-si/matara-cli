@@ -16,16 +16,18 @@ use crate::{
 #[derive(Deserialize, Serialize)]
 pub(crate) struct Metadata {
     pub identifier: String,
-    pub address: String,
+    pub websocket_url: String,
+    pub enabled: bool,
     pub registered_at: String,
 }
 
 impl Metadata {
     fn text(&self) -> String {
         format!(
-            "{}\t{}\t{}",
+            "{}\t{}\t{}\t{}",
             printable(&self.identifier),
-            printable(&self.address),
+            printable(&self.websocket_url),
+            if self.enabled { "enabled" } else { "disabled" },
             printable(&self.registered_at)
         )
     }
@@ -48,9 +50,9 @@ pub fn run(client: &Client, command: &ExtensionCommand, output: Output) -> Resul
     match command {
         ExtensionCommand::Register {
             identifier,
-            address,
+            websocket_url,
         } => {
-            let row = register(client, identifier, address)?;
+            let row = register(client, identifier, websocket_url, None)?;
             match output {
                 Output::Json => println!("{}", json!({ "data": row })),
                 Output::Text => println!("{}\t{}", row.metadata.text(), printable(&row.key)),
@@ -63,16 +65,28 @@ pub fn run(client: &Client, command: &ExtensionCommand, output: Output) -> Resul
                 Output::Text => rows.iter().for_each(|row| println!("{}", row.text())),
             }
         }
+        ExtensionCommand::Enable { identifier } => {
+            print_row(&set_enabled(client, identifier, true)?, output);
+        }
+        ExtensionCommand::Disable { identifier } => {
+            print_row(&set_enabled(client, identifier, false)?, output);
+        }
         ExtensionCommand::Remove { identifier } => {
             let path = registry_path(identifier)?;
-            let row: Metadata = write(client, Method::DELETE, &path, None, "remove")?;
-            match output {
-                Output::Json => println!("{}", json!({ "data": row })),
-                Output::Text => println!("{}", row.text()),
-            }
+            print_row(
+                &write(client, Method::DELETE, &path, None, "remove")?,
+                output,
+            );
         }
     }
     Ok(())
+}
+
+fn print_row(row: &Metadata, output: Output) {
+    match output {
+        Output::Json => println!("{}", json!({ "data": row })),
+        Output::Text => println!("{}", row.text()),
+    }
 }
 
 pub fn status(
@@ -127,11 +141,26 @@ pub(crate) fn registrations(client: &Client) -> Result<Vec<Metadata>, String> {
 pub(crate) fn register(
     client: &Client,
     identifier: &str,
-    address: &str,
+    websocket_url: &str,
+    enabled: Option<bool>,
 ) -> Result<Registration, String> {
     let path = registry_path(identifier)?;
-    let body = json!({ "address": address });
+    let mut body = json!({ "websocket_url": websocket_url });
+    if let Some(enabled) = enabled {
+        body["enabled"] = json!(enabled);
+    }
     write(client, Method::PUT, &path, Some(&body), "register")
+}
+
+pub(crate) fn set_enabled(
+    client: &Client,
+    identifier: &str,
+    enabled: bool,
+) -> Result<Metadata, String> {
+    let path = registry_path(identifier)?;
+    let body = json!({ "enabled": enabled });
+    let action = if enabled { "enable" } else { "disable" };
+    write(client, Method::PATCH, &path, Some(&body), action)
 }
 
 pub(crate) fn remove_if_present(client: &Client, identifier: &str) -> Result<(), String> {
@@ -178,8 +207,12 @@ fn extension_error(action: &str, error: Error) -> String {
                 401 => ": authentication required",
                 403 => ": permission denied",
                 404 => ": resource not found",
-                422 if p.fields.iter().any(|(field, _, _)| field == "/address") => {
-                    ": address must be an absolute HTTP(S) URL with a host and optional base path"
+                422 if p
+                    .fields
+                    .iter()
+                    .any(|(field, _, _)| field == "/websocket_url") =>
+                {
+                    ": WebSocket URL must be a ws:// or wss:// URL with a host"
                 }
                 422 if p.fields.iter().any(|(field, _, _)| field == "/identifier") => {
                     ": identifier must be a lowercase reverse-domain name"
