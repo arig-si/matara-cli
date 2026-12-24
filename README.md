@@ -75,7 +75,7 @@ matara docker extension enable NAME --extension-image NAME=local/extension:dev
 
 With `docker up`, repeat `--extension-image` for different Extensions. You can also override an already enabled Extension without repeating `--extension`. The running container uses the chosen image until it is reconciled again. The next start or enable without the flag uses the catalog image.
 
-Enable prints a direct loopback URL for the Extension's owner page. Open this URL in your browser and keep the full link private because its fragment grants owner access. Run the enable command again to get the link. `matara docker status` shows the state of each catalog Extension without printing credentials.
+Enable prints a direct loopback URL for the Extension's owner page. Open this URL in your browser and keep the full link private because its fragment grants owner access. Run the enable command again to get the link. `matara docker status` shows the state of each catalog Extension without printing credentials. One turned off with `matara extension disable` shows as `disabled in Matara` and stays off across `matara docker up`; `matara docker extension enable NAME` turns it on again.
 
 Run `matara docker extension disable NAME` while the stack is running to stop the Extension and remove its registration. Its data stays in a Docker volume for the next enable. A regular `matara docker down` retains the enabled choices and data, and the next `matara docker up` starts those Extensions again.
 
@@ -214,14 +214,16 @@ Load prints `floor_id`, `floor`, `floor_created`, `revision_id` and `default` as
 
 ## Register an Extension and set up a Station
 
-An Extension is shared across the installation. An Owner supplies its reverse-domain identifier and an absolute HTTP(S) address with a host and optional base path. The address cannot include credentials, a query or a fragment. Registering an existing identifier replaces its address and rotates its key.
+An Extension is shared across the installation. An Owner supplies its reverse-domain identifier and the `ws://` or `wss://` URL Matara connects to. Registering an existing identifier replaces its WebSocket URL and rotates its key, and leaves it enabled.
 
 ```sh
-(umask 077; set -C; matara extension register com.example.tickets https://tickets.example/api -o json > tickets-registration.json)
+(umask 077; set -C; matara extension register com.example.tickets wss://tickets.example/matara -o json > tickets-registration.json)
 matara extension list -o text
+matara extension disable com.example.tickets
+matara extension enable com.example.tickets
 ```
 
-The registration result includes the key once. Give it to the Extension service so it can verify calls from Matara. The Owner-only list and remove commands show the identifier, address and registration time. These commands and Floor Extension status accept `-o json|text`.
+The registration result includes the key once. Give it to the Extension service so it can verify calls from Matara. `disable` turns an Extension off without removing it, so its key and WebSocket URL stay, and `enable` turns it on again. The Owner-only list, enable, disable and remove commands show the identifier, WebSocket URL, whether it is enabled and the registration time. These commands and Floor Extension status accept `-o json|text`.
 
 Save this as `floors/tickets/floor.yaml`.
 

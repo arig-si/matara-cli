@@ -152,15 +152,27 @@ async fn route(
         (Method::PUT, ["extensions", identifier]) => {
             let input = json_body();
             assert_eq!(input.as_object().unwrap().len(), 1);
-            let address = input["address"].as_str().unwrap();
+            let websocket_url = input["websocket_url"].as_str().unwrap();
             f.registrations += 1;
             // Deliberately include an extra field on reads to exercise the CLI allowlist.
             let row = json!({
-                "identifier": identifier, "address": address, "registered_at": TIMESTAMP,
+                "identifier": identifier, "websocket_url": websocket_url, "enabled": true,
+                "registered_at": TIMESTAMP,
                 "key": format!("test-key-{}", f.registrations)
             });
             f.extensions.insert(identifier.to_string(), row.clone());
             resource(&row)
+        }
+        (Method::PATCH, ["extensions", identifier]) => {
+            let input = json_body();
+            assert_eq!(input.as_object().unwrap().len(), 1);
+            match f.extensions.get_mut(*identifier) {
+                Some(row) => {
+                    row["enabled"] = json!(input["enabled"].as_bool().unwrap());
+                    resource(row)
+                }
+                None => StatusCode::NOT_FOUND.into_response(),
+            }
         }
         (Method::GET, ["extensions"]) => {
             named_page(&uri, "identifier", f.extensions.values().cloned().collect())
@@ -1170,7 +1182,7 @@ fn extension_registry_and_status_page_with_one_time_key_output() {
         "extension",
         "register",
         "com.example.tickets",
-        "https://tickets.example/api",
+        "wss://tickets.example/matara",
     ];
     let first = success(matara(&url, &register));
     assert!(
@@ -1187,7 +1199,7 @@ fn extension_registry_and_status_page_with_one_time_key_output() {
             "extension",
             "register",
             "com.example.backup",
-            "http://backup.example",
+            "ws://backup.example",
         ],
     ));
 
@@ -1198,9 +1210,34 @@ fn extension_registry_and_status_page_with_one_time_key_output() {
     assert_eq!(rows[1]["identifier"], "com.example.tickets");
     assert!(rows.iter().all(|row| row.get("key").is_none()));
 
+    assert_eq!(rows[1]["websocket_url"], "wss://tickets.example/matara");
+    assert_eq!(rows[1]["enabled"], true);
+
+    let off = success(matara(
+        &url,
+        &["extension", "disable", "com.example.tickets"],
+    ));
+    assert_eq!(off["data"]["enabled"], false);
+    assert!(off["data"].get("key").is_none());
+    let text = matara(&url, &["extension", "list", "-o", "text"]);
+    assert!(
+        stdout(&text).contains("com.example.tickets\twss://tickets.example/matara\tdisabled\t")
+    );
+    let on = matara(
+        &url,
+        &["extension", "enable", "com.example.tickets", "-o", "text"],
+    );
+    assert!(
+        stdout(&on).starts_with("com.example.tickets\twss://tickets.example/matara\tenabled\t")
+    );
+    let unknown = matara(&url, &["extension", "enable", "com.example.unknown"]);
+    assert!(!unknown.status.success() && stderr(&unknown).contains("404"));
+
     for args in [
         &register[..],
         &["extension", "list"],
+        &["extension", "enable", "com.example.tickets"],
+        &["extension", "disable", "com.example.tickets"],
         &["extension", "remove", "com.example.tickets"],
     ] {
         let denied = matara_command(&url, args)

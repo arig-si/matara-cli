@@ -68,7 +68,8 @@ fn start_matara_with_registry(registry: Arc<Mutex<Registry>>) -> u16 {
                 move |axum::extract::Path(identifier): axum::extract::Path<String>, Json(body): Json<Value>| async move {
                     let mut state = registry.lock().unwrap();
                     state.puts += 1;
-                    let row = json!({"identifier": identifier, "address": body["address"], "registered_at": state.puts.to_string()});
+                    let enabled = body.get("enabled").cloned().unwrap_or(json!(true));
+                    let row = json!({"identifier": identifier, "websocket_url": body["websocket_url"], "enabled": enabled, "registered_at": state.puts.to_string()});
                     state.row = Some(row.clone());
                     let mut response = row;
                     response["key"] = json!(format!("registration-key-{}", state.puts));
@@ -76,6 +77,14 @@ fn start_matara_with_registry(registry: Arc<Mutex<Registry>>) -> u16 {
                         return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"detail": response["key"]})));
                     }
                     (StatusCode::OK, Json(json!({"data": response})))
+                }
+            }).patch({
+                let registry = Arc::clone(&registry);
+                move |Json(body): Json<Value>| async move {
+                    let mut state = registry.lock().unwrap();
+                    let row = state.row.as_mut().unwrap();
+                    row["enabled"] = body["enabled"].clone();
+                    Json(json!({"data": row.clone()}))
                 }
             }).delete(move || async move {
                 let mut state = registry.lock().unwrap();
@@ -1131,7 +1140,8 @@ fn catalog_lifecycle_reconciles_registration_and_container_and_keeps_data() {
     assert_eq!(registry.lock().unwrap().puts, 2);
     let row = registry.lock().unwrap().row.clone().unwrap();
     assert_eq!(row["identifier"], "si.arig.matara.github");
-    assert_eq!(row["address"], "http://extension-github:8080");
+    assert_eq!(row["websocket_url"], "ws://extension-github:8080/matara");
+    assert_eq!(row["enabled"], true);
     let env = std::fs::read_to_string(tmp.path().join("extension-environment")).unwrap();
     let fields: Vec<_> = env.lines().collect();
     assert_eq!(fields[0], "registration-key-2");
@@ -1176,6 +1186,25 @@ fn catalog_lifecycle_reconciles_registration_and_container_and_keeps_data() {
     assert!(tmp.path().join("extension-running").exists());
     assert_eq!(registry.lock().unwrap().puts, 2);
 
+    let turn_off = || registry.lock().unwrap().row.as_mut().unwrap()["enabled"] = json!(false);
+    let enabled = || registry.lock().unwrap().row.as_ref().unwrap()["enabled"].clone();
+    turn_off();
+    assert!(run(&["status"], true).contains("Extension github: disabled in Matara"));
+    let kept = matara(&home, &bin, port, &["up"]);
+    assert!(kept.status.success(), "{}", text(&kept));
+    assert_eq!(enabled(), false);
+    enable();
+    assert_eq!(enabled(), true);
+    assert_eq!(registry.lock().unwrap().puts, 2);
+
+    turn_off();
+    registry.lock().unwrap().row.as_mut().unwrap()["websocket_url"] = json!("");
+    let upgraded = matara(&home, &bin, port, &["up"]);
+    assert!(upgraded.status.success(), "{}", text(&upgraded));
+    assert_eq!(registry.lock().unwrap().puts, 3);
+    assert_eq!(enabled(), false);
+    enable();
+
     let fail = tmp.path().join("extension-remove-fails");
     std::fs::write(&fail, "").unwrap();
     run(&["extension", "disable", "github"], false);
@@ -1190,16 +1219,17 @@ fn catalog_lifecycle_reconciles_registration_and_container_and_keeps_data() {
 
     let custom = json!({
         "identifier": "si.arig.matara.github",
-        "address": "https://example.test/extension",
+        "websocket_url": "wss://example.test/matara",
+        "enabled": true,
         "registered_at": "custom",
     });
     registry.lock().unwrap().row = Some(custom.clone());
-    assert!(run(&["extension", "enable", "github"], false).contains("different address"));
+    assert!(run(&["extension", "enable", "github"], false).contains("different WebSocket URL"));
     run(&["extension", "disable", "github"], true);
     assert_eq!(registry.lock().unwrap().row.take(), Some(custom));
 
     enable();
-    assert_eq!(registry.lock().unwrap().puts, 3);
+    assert_eq!(registry.lock().unwrap().puts, 4);
     assert_eq!(std::fs::read_to_string(&volume).unwrap(), "connected");
     run(&["extension", "disable", "github"], true);
     run(&["down", "--remove-data", "--yes"], true);
