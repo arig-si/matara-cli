@@ -165,7 +165,7 @@ top_group:
     - name: sales
       mcp_servers:
         - name: crm
-          url: http://host.docker.internal:8787/mcp
+          url: https://crm.example.com/mcp
           headers:
             Authorization: { secret: crm-token }
             X-Tenant: acme
@@ -181,7 +181,7 @@ top_group:
           when: Use Claude Code
 ```
 
-Start the stack with `matara docker up` and run the CRM MCP server on host port 8787. On macOS, Docker Desktop supplies `host.docker.internal`. On native Linux, the generated Compose file maps it to `host-gateway` for the Matara service. Bind the CRM listener to the host gateway address or another interface reachable from the Docker bridge, such as `0.0.0.0`. Native Linux loopback alone is insufficient.
+Run the CRM MCP server at an address Matara can reach.
 
 Put a request to call the CRM `lookup` tool in `crm-check.md`. As a Floor Owner, supply the full Authorization value including `Bearer ` in a private file, or via `printf %s "$CRM_AUTHORIZATION" | matara floor secret set CRM crm-token --stdin`. A secret must hold 1 to 8192 bytes. The CLI sends ASCII input without trimming, so omit a trailing newline. Run `set` again to replace the value.
 

@@ -14,11 +14,11 @@ use crate::{
 };
 
 #[derive(Deserialize, Serialize)]
-pub(crate) struct Metadata {
-    pub identifier: String,
-    pub websocket_url: String,
-    pub enabled: bool,
-    pub registered_at: String,
+struct Metadata {
+    identifier: String,
+    websocket_url: String,
+    enabled: bool,
+    registered_at: String,
 }
 
 impl Metadata {
@@ -34,10 +34,10 @@ impl Metadata {
 }
 
 #[derive(Deserialize, Serialize)]
-pub(crate) struct Registration {
+struct Registration {
     #[serde(flatten)]
-    pub metadata: Metadata,
-    pub key: String,
+    metadata: Metadata,
+    key: String,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -52,7 +52,7 @@ pub fn run(client: &Client, command: &ExtensionCommand, output: Output) -> Resul
             identifier,
             websocket_url,
         } => {
-            let row = register(client, identifier, websocket_url, None)?;
+            let row = register(client, identifier, websocket_url)?;
             match output {
                 Output::Json => println!("{}", json!({ "data": row })),
                 Output::Text => println!("{}\t{}", row.metadata.text(), printable(&row.key)),
@@ -134,42 +134,25 @@ pub fn status(
     Ok(())
 }
 
-pub(crate) fn registrations(client: &Client) -> Result<Vec<Metadata>, String> {
+fn registrations(client: &Client) -> Result<Vec<Metadata>, String> {
     list(client, "/extensions", "list")
 }
 
-pub(crate) fn register(
+fn register(
     client: &Client,
     identifier: &str,
     websocket_url: &str,
-    enabled: Option<bool>,
 ) -> Result<Registration, String> {
     let path = registry_path(identifier)?;
-    let mut body = json!({ "websocket_url": websocket_url });
-    if let Some(enabled) = enabled {
-        body["enabled"] = json!(enabled);
-    }
+    let body = json!({ "websocket_url": websocket_url });
     write(client, Method::PUT, &path, Some(&body), "register")
 }
 
-pub(crate) fn set_enabled(
-    client: &Client,
-    identifier: &str,
-    enabled: bool,
-) -> Result<Metadata, String> {
+fn set_enabled(client: &Client, identifier: &str, enabled: bool) -> Result<Metadata, String> {
     let path = registry_path(identifier)?;
     let body = json!({ "enabled": enabled });
     let action = if enabled { "enable" } else { "disable" };
     write(client, Method::PATCH, &path, Some(&body), action)
-}
-
-pub(crate) fn remove_if_present(client: &Client, identifier: &str) -> Result<(), String> {
-    let path = registry_path(identifier)?;
-    match client.write(Method::DELETE, &path, None) {
-        Ok(_) => Ok(()),
-        Err(Error::Refused(problem)) if problem.status == 404 => Ok(()),
-        Err(error) => Err(extension_error("remove", error)),
-    }
 }
 
 fn registry_path(identifier: &str) -> Result<String, String> {

@@ -6,7 +6,7 @@ All notable changes to matara-cli are listed here. The format follows [Keep a Ch
 
 ### Changed
 
-- `matara extension register` takes the `ws://` or `wss://` URL Matara connects to instead of an HTTP address, and the Extension commands show it. `matara docker up` and `matara docker extension enable` register the GitHub Extension that way. It needs a Matara and a GitHub Extension that speak Extension protocol version 1. (#31)
+- `matara extension register` takes the `ws://` or `wss://` URL Matara connects to instead of an HTTP address, and the Extension commands show it. It needs a Matara that speaks Extension protocol version 1. (#31)
 - `matara wo accept`, `reject`, `amend`, `cancel`, `retry` and `budget` call Matara's per-command Work Item routes such as `/rest/v1/items/{id}/cancel`, which replace `/actions/{action}`. They need a Matara that has the new routes. (#26)
 
 ### Fixed
@@ -21,8 +21,6 @@ All notable changes to matara-cli are listed here. The format follows [Keep a Ch
 - `matara extension enable` and `disable` turn a registered Extension on and off without removing it, and the Extension commands show whether it is enabled. (#31)
 - A Station in `floor.yaml` can declare its `worker`: the Harness it runs and the labels its Workbench requires. `matara floor load`, `export` and the diff handle it, and `FORMAT.md` describes it. It needs a Matara that stores `worker`. (#28)
 - Every commit on `main` publishes the three release tarballs at `ghcr.io/arig-si/matara-cli:<commit SHA>`, for anyone to download with `oras pull`. Such a build reports a version like `0.3.0-dev.abc1234`. (#15)
-- `matara docker status --output json` prints the stack's name, address, services and whether it is `running`, with its Extensions, external model proxy and provider sign-ins, for programs to read. Without `--output`, status prints text as before. (#14)
-- `matara docker --name NAME` (or `MATARA_STACK_NAME`) names a local stack, so several stacks can run on one machine. The name gives the stack's folder `~/.matara/NAME`, its Docker project and its target; without it the stack is `docker`, as before. `matara docker status` shows the name. (#13)
 - `--target NAME` (or `MATARA_TARGET`) uses a saved target for one command and leaves the selected target as it is. (#13)
 
 ### Changed
@@ -31,25 +29,14 @@ All notable changes to matara-cli are listed here. The format follows [Keep a Ch
 - `matara wo show` no longer lists what waits on the user, and `--watch` stops only when the Work Order ends (#21)
 - `matara wo show`, `wo resume` and `wo result` read History texts where Matara now sends them. This release needs the matching Matara: with an older one, push back reasons, delivery messages and Recent texts are missing. (#20)
 - Say user instead of person in the help, README and code, following Matara's rename; `--customer` takes a user id or an email (#16)
-- `matara docker up` no longer selects the stack's target, even when none is selected: run `matara use docker` once, or pass `--target docker`. (#13)
-- `matara docker up` remembers the model proxy's port, like Matara's, and reuses both when no port flag is given. (#13)
-- `matara docker down --remove-data` also removes the stack's target and its folder, keeping files the CLI did not put there. (#13)
 
 ### Removed
 
-- The hidden `--project` flag and `MATARA_STACK_PROJECT`: the stack's name gives its project. A stack keeps the project it was made with. (#13)
+- `matara docker` and its subcommands. To run a Matara on your machine, use [matara-ce](https://github.com/arig-si/matara-ce). (#32)
 
 ### Changed
 
-- The CLI config holds named targets, each with a `url` and a `token_file`, and no longer holds tokens. `matara use` takes a target's name. A config in the old format is converted the first time it is read. (#12)
-- `matara docker up` keeps the owner API token in the stack folder as `secrets/owner-token`, so changing the stack's port no longer loses the login. (#12)
-
-### Fixed
-
-- `matara docker down --remove-data` also deletes the saved owner API token. (#12)
-
-### Changed
-
+- The CLI config holds named targets, each with a `url` and a `token_file`, and no longer holds tokens. `matara use` takes a target's name. A config written by 0.3.0 or earlier is not read: remove or rewrite it. (#12)
 - The Work Order CLI uses Asks, and `matara wo answer -o json` reports `ask_id`. (#11)
 
 ## [0.3.0] - 2026-12-01

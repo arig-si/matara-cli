@@ -2,9 +2,7 @@
 
 > Found a bug or have an idea for this component? Open an issue in [arig-si/matara-ce](https://github.com/arig-si/matara-ce/issues). This repository does not take issues; report security problems privately through its Security tab.
 
-[Install the `matara` command](#install), then run `matara docker up` to start a local Matara stack. See the [quickstart](https://arig-si.github.io/getting-started/quickstart/) for the full walk-through.
-
-Already have a Matara running? See [Connect to an existing Matara](#connect-to-an-existing-matara).
+[Install the `matara` command](#install), then [connect it to a Matara](#connect-to-a-matara). To run a Matara on your machine, see [matara-ce](https://github.com/arig-si/matara-ce).
 
 Use the CLI to load Floors, submit and follow Work Orders, and act on deliveries. For definitions of these terms, see Matara's [Concepts section](https://github.com/arig-si/matara#concepts).
 
@@ -26,84 +24,7 @@ To install from a source checkout, use the Rust toolchain pinned for this reposi
 cargo install --locked --path .
 ```
 
-## Start a local Matara
-
-A *stack* is a Matara running on this machine: its containers, its data and its folder. A *target* is a Matara the CLI can talk to: an address and a token saved in the config file. Every stack has a target with the same name; a target does not need a stack.
-
-Install Docker with Compose 2.24 or newer and start the Docker daemon. Then run:
-
-```sh
-matara docker up
-matara use docker
-matara docker status
-```
-
-Open `http://localhost:18080` or `http://127.0.0.1:18080` in your browser. On the first start, Matara creates the owner `owner@example.com` and prints the path to the sign-in password, which defaults to `~/.matara/docker/secrets/owner-password`. The CLI keeps an owner API token in `~/.matara/docker/secrets/owner-token` and saves the `docker` target for the stack. Bringing a stack up never changes which target is selected: `matara use docker` selects it for the commands that follow, and `--target docker` uses it for one command.
-
-### Several stacks
-
-Every `matara docker` command acts on one stack, named by `--name` or `MATARA_STACK_NAME`. Without a name, the stack is the one called `docker`. A name is lowercase letters, digits and hyphens. The name gives the stack's folder, `~/.matara/NAME`, its Docker Compose project and network, and its target, so two stacks never share containers, volumes or networks. To start a second stack beside the first, give it a name and its own ports:
-
-```sh
-matara docker up --name acceptance --port 28080 --proxy-port 28317
-matara --target acceptance floor load ./my-floor
-matara docker status --name acceptance
-```
-
-A stack remembers its ports, and a later `up` with no port flags uses them again. When a port the stack needs is in use, `up` stops before changing anything and names the flag that chooses another port.
-
-The stack runs Matara, PostgreSQL, the `matara-docker` runtime and, by default, a model proxy. Matara and the built-in proxy are published only on `127.0.0.1`. The CLI uses `http://localhost:PORT`, while the runtime and runner containers reach Matara at `http://matara:4000` on the stack's Docker network.
-
-If you change the port of an existing stack, `matara docker up` updates the address of the stack's target and keeps its token.
-
-To sign the built-in proxy in to a model provider, run `matara docker login claude` or `matara docker login codex` and follow the printed instructions. Codex also supports `--device-code`. Use `matara docker status` to see the stack, runners and provider sign-ins.
-
-The published `matarunner` image is the default Station image. You can supply a custom image with the tools your Floor needs, and the installed Matara release supplies the Runner and adapters. See the Floor format for image requirements and a minimal Dockerfile. [FORMAT.md](FORMAT.md#docker-station-image)
-
-Run `matara docker down` to stop the stack and retain its data. Use `--remove-data` to delete the database, Matara data, runner and Extension volumes, proxy sign-ins, the stack's target and the stack's folder after confirmation. Files the CLI did not put in the folder, such as `matara.env`, are kept, and so is the folder that holds them. Add `--yes` for noninteractive confirmation.
-
-### Local Extensions
-
-Use `matara docker up --extension NAME` to enable a catalog Extension when starting Matara. Repeat `--extension` for multiple names. With the stack already running, use `matara docker extension enable NAME`. An unknown name lists the available catalog entries.
-
-To use a different image for one invocation, replace `NAME` with the catalog name in these commands:
-
-```sh
-matara docker up --extension NAME --extension-image NAME=local/extension:dev
-matara docker extension enable NAME --extension-image NAME=local/extension:dev
-```
-
-With `docker up`, repeat `--extension-image` for different Extensions. You can also override an already enabled Extension without repeating `--extension`. The running container uses the chosen image until it is reconciled again. The next start or enable without the flag uses the catalog image.
-
-Enable prints a direct loopback URL for the Extension's owner page. Open this URL in your browser and keep the full link private because its fragment grants owner access. Run the enable command again to get the link. `matara docker status` shows the state of each catalog Extension without printing credentials. One turned off with `matara extension disable` shows as `disabled in Matara` and stays off across `matara docker up`; `matara docker extension enable NAME` turns it on again.
-
-Run `matara docker extension disable NAME` while the stack is running to stop the Extension and remove its registration. Its data stays in a Docker volume for the next enable. A regular `matara docker down` retains the enabled choices and data, and the next `matara docker up` starts those Extensions again.
-
-For a service you run yourself, use `matara extension register`.
-
-### Settings
-
-Flags take precedence over environment variables.
-
-| Flag | Environment | Default |
-|---|---|---|
-| `--name` | `MATARA_STACK_NAME` | `docker` |
-| `--dir` | `MATARA_STACK_DIR` | `~/.matara/NAME/` |
-| `--port` | `MATARA_STACK_PORT` | Saved Matara port, or `18080` on first start |
-| `--proxy-port` | `MATARA_STACK_PROXY_PORT` | Saved port of the built-in proxy's management API, or `18317` on first start |
-| `--matara-image` | `MATARA_STACK_MATARA_IMAGE` | `ghcr.io/arig-si/matara:0.3.0` |
-| `--docker-image` | `MATARA_STACK_DOCKER_IMAGE` | `ghcr.io/arig-si/matara-docker:0.3.0` |
-| `--runner-image` | `MATARA_STACK_RUNNER_IMAGE` | `ghcr.io/arig-si/matarunner:0.3.0` |
-
-The defaults shown are the release images for CLI version `0.3.0`. Each CLI version uses its own version as the default tag for all three images. Docker pulls missing stack images, and the runtime pulls a missing Station image when starting a run. Use the image flags or their environment variables to select a different tag, registry or locally built image.
-
-For extra Matara settings, put `NAME=value` lines in `matara.env` in the stack directory and run `matara docker up`. Compose reads this optional file using its env-file syntax and passes the settings to the Matara container.
-
-`matara docker up` generates a `MATARA_SECRETS_KEY` on its first run, keeps it in the stack's saved settings, and passes it to Matara. Matara encrypts Floor secrets and Extension keys with it and does not start without it, so it is separate from `SECRET_KEY_BASE`, which signs session cookies. A stack started before this key existed gets one on its next `up` and keeps it afterwards. To rotate it, see "Rotating MATARA_SECRETS_KEY" in the Matara README.
-
-To use an existing model proxy, pass `matara docker up --model-proxy http://proxy.example.com:8317 /path/to/proxy-key`. The URL must be reachable from the runner containers. The stack records the URL and copies the key to a private file. Pass `--model-proxy` each time you start the stack with that proxy. Running `up` without it restores the built-in proxy and its saved sign-ins.
-
-## Connect to an existing Matara
+## Connect to a Matara
 
 Use the Matara address and an API token it issued. For example, to list Work Orders:
 
@@ -117,24 +38,22 @@ matara --url https://matara.example.com --token-file "$HOME/.config/matara/remot
 | A saved target, for this command only | `--target` | `MATARA_TARGET` |
 | API token | `--token` or `--token-file` | `MATARA_TOKEN` |
 
-Flags take precedence over the environment. Give the Matara once, with `--url` or `--target`. Use HTTPS for remote targets. Plain HTTP works for loopback addresses and the saved Docker target. Prefer a token file or `MATARA_TOKEN` to passing the token as a command-line argument.
+Flags take precedence over the environment. Give the Matara once, with `--url` or `--target`. Use HTTPS for remote targets. Plain HTTP works only for loopback addresses. Prefer a token file or `MATARA_TOKEN` to passing the token as a command-line argument.
 
-By default, the CLI reads `~/.config/matara/config.yaml` (or `$XDG_CONFIG_HOME/matara/config.yaml`). Set `MATARA_CONFIG` to use a different file. The file holds named targets and the name of the current one:
+By default, the CLI reads `~/.config/matara/config.yaml` (or `$XDG_CONFIG_HOME/matara/config.yaml`). Set `MATARA_CONFIG` to use a different file. The file holds named targets, each the address of a Matara and the file with its token, and the name of the current one:
 
 ```yaml
-current: docker
+current: local
 targets:
-  docker:
-    url: http://localhost:18080
-    token_file: /home/ada/.matara/docker/secrets/owner-token
+  local:
+    url: http://localhost:4000
+    token_file: /home/ada/.config/matara/local-token
   production:
     url: https://matara.example.com
     token_file: production-token
 ```
 
-`token_file` names a file holding only the token. A relative path starts at the config file's folder. Keep token files and the config at mode 0600. `matara docker up` manages the target of each stack; add others by hand. Run `matara use <target>` to select one, or pass `--target <target>` to use one for a single command and leave the selected target as it is. With `--url` or `MATARA_URL` and no token given, the CLI uses the token of a target with the same address, and never sends a target's token anywhere else.
-
-A config from version 0.3.0 or earlier, with tokens inside it, is converted the first time the CLI reads it: each token moves to its own file, and a target other than `docker` is named after its address.
+`token_file` names a file holding only the token. A relative path starts at the config file's folder. Keep token files and the config at mode 0600. Add targets by hand. Run `matara use <target>` to select one, or pass `--target <target>` to use one for a single command and leave the selected target as it is. With `--url` or `MATARA_URL` and no token given, the CLI uses the token of a target with the same address, and never sends a target's token anywhere else.
 
 ## Create a Work Order
 
@@ -281,9 +200,9 @@ The setup script and local harness shell receive these variables.
 | `MATARA_RUN` | Launch generation |
 | `MATARA_TOKEN` | Work Item bearer |
 
-## Give a Station access to a local MCP server
+## Give a Station access to an MCP server
 
-Start the local stack with `matara docker up` and run the CRM MCP server on your host at port 8787. Docker Desktop on macOS supplies `host.docker.internal`. On native Linux, the stack adds that hostname to the Matara service using Docker's `host-gateway`. The CRM listener must bind to an address reachable from the Docker bridge, such as the host gateway address or `0.0.0.0`. A listener bound only to `127.0.0.1` on native Linux is unreachable from the container.
+Run the CRM MCP server at an address Matara can reach.
 
 Save this as `floors/crm/floor.yaml`.
 
@@ -296,7 +215,7 @@ top_group:
     - name: sales
       mcp_servers:
         - name: crm
-          url: http://host.docker.internal:8787/mcp
+          url: https://crm.example.com/mcp
           headers:
             Authorization: { secret: crm-token }
             X-Tenant: acme
@@ -356,4 +275,4 @@ All four secret commands accept the Floor's exact name or UUID and the global co
 cargo test
 ```
 
-The CLI integration tests use a mock REST API for Floors and Work Orders. Stack tests use a mock Docker command.
+The CLI integration tests use a mock REST API.
