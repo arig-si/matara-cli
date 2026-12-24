@@ -16,10 +16,6 @@ fn five() -> i64 {
     5
 }
 
-fn is_false(b: &bool) -> bool {
-    !*b
-}
-
 /// The keys from `floor.yaml` that Matara uses.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -89,13 +85,10 @@ pub struct Station {
     /// From `stations/<name>/prompt.md`.
     #[serde(skip)]
     pub prompt: Option<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub profiles: Vec<Profile>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worker: Option<Worker>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub skills: Vec<String>,
-    // Preserve presence through preflight so remote-acp also rejects an explicit empty list.
     #[serde(
         default,
         deserialize_with = "present_yaml",
@@ -206,23 +199,6 @@ impl Worker {
             }
         }
     }
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Profile {
-    pub name: String,
-    pub harness: String,
-    #[serde(default, skip_serializing_if = "Map::is_empty")]
-    pub harness_settings: Map<String, Value>,
-    pub model: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub effort: Option<String>,
-    pub when: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub cost_hint: Option<String>,
-    #[serde(default, skip_serializing_if = "is_false")]
-    pub recommended: bool,
 }
 
 /// A Floor Revision: `floor.yaml`, the Stations' texts and the Skills' files.
@@ -486,13 +462,9 @@ fn is_json_data(value: &Yaml) -> bool {
 }
 
 fn validate_extensions_and_setup(station: &mut Station, problems: &mut Vec<String>) {
-    let remote = station.profiles.iter().any(|p| p.harness == "remote-acp");
     let name = &station.name;
     match &station.extensions {
         None => {}
-        Some(_) if remote => problems.push(format!(
-            "Station {name:?}.extensions: omit this field when a Profile uses remote-acp"
-        )),
         Some(Yaml::Mapping(map)) if map.is_empty() => station.extensions = None,
         Some(Yaml::Mapping(map)) => {
             for (key, value) in map {
@@ -511,9 +483,6 @@ fn validate_extensions_and_setup(station: &mut Station, problems: &mut Vec<Strin
     }
     match &station.setup {
         None => {}
-        Some(_) if remote => problems.push(format!(
-            "Station {name:?}.setup: omit this field when a Profile uses remote-acp"
-        )),
         Some(Yaml::Null) => station.setup = None,
         Some(Yaml::String(script)) if !script.contains('\0') => {}
         Some(_) => problems.push(format!(
@@ -527,12 +496,6 @@ fn validate_mcp_servers(station: &mut Station, problems: &mut Vec<String>) {
         return;
     };
     let at = format!("Station {:?}.mcp_servers", station.name);
-    if station.profiles.iter().any(|p| p.harness == "remote-acp") {
-        problems.push(format!(
-            "{at}: omit this field when a Profile uses remote-acp"
-        ));
-        return;
-    }
     let Yaml::Sequence(servers) = servers else {
         problems.push(format!("{at}: expected a list of server declarations"));
         return;
@@ -541,14 +504,6 @@ fn validate_mcp_servers(station: &mut Station, problems: &mut Vec<String>) {
         station.mcp_servers = None;
         return;
     }
-    if station
-        .profiles
-        .iter()
-        .any(|p| !matches!(p.harness.as_str(), "codex" | "claude-code" | "claude_code"))
-    {
-        problems.push(format!("{at}: requires Codex or Claude Code Profiles"));
-    }
-
     let mut names = BTreeSet::new();
     for (i, server) in servers.iter_mut().enumerate() {
         let at = format!("{at}[{i}]");
@@ -904,18 +859,6 @@ pub fn from_remote(
                 text(s, "name")
             ));
         }
-        let profiles = s
-            .get("profiles")
-            .cloned()
-            .map(serde_json::from_value::<Vec<Profile>>)
-            .transpose()
-            .map_err(|e| {
-                format!(
-                    "Station {:?}: its profiles are not as expected: {e}",
-                    text(s, "name")
-                )
-            })?
-            .unwrap_or_default();
         let worker = s
             .get("worker")
             .filter(|value| !value.is_null())
@@ -946,7 +889,6 @@ pub fn from_remote(
             title: opt_text(s, "title"),
             job: opt_text(s, "job"),
             prompt: opt_text(s, "prompt"),
-            profiles,
             worker,
             skills: s
                 .get("skills")
@@ -1127,12 +1069,6 @@ pub fn diff(want: &FloorDef, got: &FloorDef) -> Vec<String> {
                     format!("station {n}.prompt"),
                     &a.prompt,
                     &b.prompt,
-                );
-                cmp(
-                    &mut out,
-                    format!("station {n}.profiles"),
-                    &a.profiles,
-                    &b.profiles,
                 );
                 cmp(
                     &mut out,

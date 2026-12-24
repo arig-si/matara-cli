@@ -338,35 +338,7 @@ async fn route(
                 _ => &mut f.stations,
             };
             let patch = json_body();
-            if *kind == "stations" {
-                if patch.get("profiles").is_some() {
-                    assert!(patch["mcp_servers"].is_array());
-                } else {
-                    assert!(patch.get("mcp_servers").is_none());
-                }
-            }
             let row = rows.get_mut(*id).unwrap();
-            if *kind == "stations"
-                && patch["profiles"].as_array().is_some_and(|profiles| {
-                    profiles
-                        .iter()
-                        .any(|profile| profile["harness"] == "remote-acp")
-                })
-            {
-                if row["extensions"]
-                    .as_object()
-                    .is_some_and(|map| !map.is_empty())
-                {
-                    assert_eq!(patch["extensions"], json!({}));
-                } else {
-                    assert!(patch.get("extensions").is_none());
-                }
-                if row["setup"].is_null() {
-                    assert!(patch.get("setup").is_none());
-                } else {
-                    assert_eq!(patch.get("setup"), Some(&Value::Null));
-                }
-            }
             row.as_object_mut()
                 .unwrap()
                 .extend(patch.as_object().unwrap().clone());
@@ -496,15 +468,6 @@ top_group:
   stations:
     - name: manager
       title: Manager
-      profiles:
-        - name: default
-          harness: claude-code
-          harness_settings: {subagents: false}
-          model: opus
-          effort: high
-          when: Real work
-          cost_hint: high
-          recommended: true
       skills: [house-rules]
       mcp_servers:
         - name: crm
@@ -595,7 +558,6 @@ fn loads_into_a_fresh_matara_and_exports_the_same_floor() {
     for key in [
         "image: example/runner:1",
         "load_on_start:",
-        "subagents: false",
         "name: qa",
         "root_station: manager",
         "secret: crm-token",
@@ -654,8 +616,6 @@ fn a_new_revision_is_not_the_default_without_the_flag_and_changes_are_applied() 
     put_file(&root, "stations/manager/prompt.md", "You manage better.\n");
     put_file(&root, "skills/house-rules/SKILL.md", "# Updated rules\n");
     let yaml = replace_mcp_servers("")
-        .replace("harness: claude-code", "harness: remote-acp")
-        .replace("          harness_settings: {subagents: false}\n", "")
         .replace("    - name: build\n      position: 1\n", "")
         .replace(
             "        - name: tester\n",
@@ -762,15 +722,6 @@ fn rejects_invalid_mcp_declarations_before_connecting() {
         (
             FLOOR_YAML.replace(default_ref, "{secret: crm-token, value: private-marker}"),
             "mcp_servers[0].headers",
-        ),
-        (
-            FLOOR_YAML.replace("harness: claude-code", "harness: remote-acp"),
-            "mcp_servers",
-        ),
-        (
-            replace_mcp_servers("      mcp_servers: []\n")
-                .replace("harness: claude-code", "harness: remote-acp"),
-            "mcp_servers",
         ),
         (
             replace_mcp_servers("      mcp_servers: null\n"),
@@ -1031,24 +982,6 @@ fn extensions_and_setup_round_trip_then_clear_in_a_remote_fork() {
     let cleared = success(load(&url, &root, &[]));
     assert_eq!(check_station(&cleared)["extensions"], json!({}));
     assert!(check_station(&cleared)["setup"].is_null());
-
-    let remote = replace_mcp_servers("").replace("harness: claude-code", "harness: remote-acp");
-    put_file(&root, "floor.yaml", &remote);
-    let third = success(load(&url, &root, &["--make-default"]));
-    assert_eq!(check_station(&third)["extensions"], json!({}));
-    assert!(check_station(&third)["setup"].is_null());
-
-    let remote_out = dir.path().join("remote-exported");
-    export(&url, &remote_out, None);
-    let yaml = std::fs::read_to_string(remote_out.join("floor.yaml")).unwrap();
-    assert!(!yaml.contains("extensions:") && !yaml.contains("setup:"));
-    success(load(&url, &remote_out, &[]));
-
-    let (fresh_url, fresh_state) = serve();
-    success(load(&fresh_url, &remote_out, &[]));
-    for station in fresh_state.lock().unwrap().stations.values() {
-        assert!(station.get("extensions").is_none() && station.get("setup").is_none());
-    }
 }
 
 #[test]
@@ -1128,29 +1061,19 @@ fn rejects_an_empty_label_name_and_too_many_labels_before_connecting() {
 fn rejects_invalid_extensions_and_setup_before_connecting() {
     let dir = tempfile::tempdir().unwrap();
     let root = floor_folder(dir.path());
-    for (fields, field, remote) in [
-        ("extensions: null", "extensions", false),
-        ("extensions: {invalid: {}}", "extensions", false),
-        ("extensions: {com.example: []}", "extensions", false),
+    for (fields, field) in [
+        ("extensions: null", "extensions"),
+        ("extensions: {invalid: {}}", "extensions"),
+        ("extensions: {com.example: []}", "extensions"),
         (
             "extensions: {com.example: {nested: [{true: x}]}}",
             "extensions",
-            false,
         ),
-        (
-            "extensions: {com.example: {nested: [.nan]}}",
-            "extensions",
-            false,
-        ),
-        ("setup: 42", "setup", false),
-        (r#"setup: "\0""#, "setup", false),
-        ("extensions: {}", "extensions", true),
-        (r#"setup: """#, "setup", true),
+        ("extensions: {com.example: {nested: [.nan]}}", "extensions"),
+        ("setup: 42", "setup"),
+        (r#"setup: "\0""#, "setup"),
     ] {
-        let mut yaml = replace_mcp_servers(&format!("      {fields}\n"));
-        if remote {
-            yaml = yaml.replace("harness: claude-code", "harness: remote-acp");
-        }
+        let yaml = replace_mcp_servers(&format!("      {fields}\n"));
         put_file(&root, "floor.yaml", &yaml);
         let out = load("unusable-address", &root, &[]);
         let error = stderr(&out);

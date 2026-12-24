@@ -38,7 +38,7 @@ fn uploads_folder_inputs_and_monitors_by_default() {
                     json!({
                         "floor_id":"floor", "title":"Title", "budget_nano":5_000_000_000i64,
                         "request":"# Title\n\nExact request.\n", "due_on":"2026-12-31",
-                        "profile":"fast", "customer_email":"customer@example.com",
+                        "customer_email":"customer@example.com",
                         "attachments":[{"label":"brief.txt","file_sha256":SHA}]
                     })
                 );
@@ -68,7 +68,7 @@ fn uploads_folder_inputs_and_monitors_by_default() {
     let dir = tempfile::tempdir().unwrap();
     fs::create_dir(dir.path().join("inputs")).unwrap();
     fs::write(dir.path().join("inputs/brief.txt"), "hello").unwrap();
-    fs::write(dir.path().join("work-order.md"), "---\nfloor: product\nbudget: 5\ncustomer: customer@example.com\ndue: 2026-12-31\nprofile: fast\n---\n\n# Title\n\nExact request.\n").unwrap();
+    fs::write(dir.path().join("work-order.md"), "---\nfloor: product\nbudget: 5\ncustomer: customer@example.com\ndue: 2026-12-31\n---\n\n# Title\n\nExact request.\n").unwrap();
     let output = matara(&url, &["create", dir.path().to_str().unwrap(), "--yes"])
         .output()
         .unwrap();
