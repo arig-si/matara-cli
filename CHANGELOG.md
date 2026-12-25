@@ -6,7 +6,7 @@ All notable changes to matara-cli are listed here. The format follows [Keep a Ch
 
 ### Removed
 
-- `matara wo answer-approval`, and what `matara wo show` and `wo resume` read of Runs and ApprovalRequests: what each agent is doing, runner trouble, setup output and waiting ApprovalRequests. In `matara wo show -o json`, items have no `activity` and trouble has no `setup_output`. Blockers, Asks and History show as before. (#PRNUM)
+- `matara wo answer-approval`, and what `matara wo show` and `wo resume` read of Runs and ApprovalRequests: what each agent is doing, runner trouble, setup output and waiting ApprovalRequests. In `matara wo show -o json`, items have no `activity` and trouble has no `setup_output`. Blockers, Asks and History show as before. (#34)
 - Profiles: the `profiles` key of a Station in `floor.yaml`, `matara wo create --profile` and the `profile` front matter key. A Floor file or Work Order that still has them is refused. (#33)
 
 ### Changed
