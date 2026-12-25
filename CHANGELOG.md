@@ -11,6 +11,7 @@ All notable changes to matara-cli are listed here. The format follows [Keep a Ch
 
 ### Changed
 
+- `matara extension register` takes the title Matara shows for the Extension with the required `--title`, and the Extension commands show it after the identifier. It needs a Matara that stores Extension titles. (#35)
 - `matara extension register` takes the `ws://` or `wss://` URL Matara connects to instead of an HTTP address, and the Extension commands show it. It needs a Matara that speaks Extension protocol version 1. (#31)
 - `matara wo accept`, `reject`, `amend`, `cancel`, `retry` and `budget` call Matara's per-command Work Item routes such as `/rest/v1/items/{id}/cancel`, which replace `/actions/{action}`. They need a Matara that has the new routes. (#26)
 

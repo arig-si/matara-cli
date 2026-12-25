@@ -130,16 +130,16 @@ Load prints `floor_id`, `floor`, `floor_created`, `revision_id` and `default` as
 
 ## Register an Extension and set up a Station
 
-An Extension is shared across the installation. An Owner supplies its reverse-domain identifier and the `ws://` or `wss://` URL Matara connects to. Registering an existing identifier replaces its WebSocket URL and rotates its key, and leaves it enabled.
+An Extension is shared across the installation. An Owner supplies its reverse-domain identifier, the `ws://` or `wss://` URL Matara connects to and the title Matara shows for it. Registering an existing identifier replaces its WebSocket URL and title and rotates its key, and leaves it enabled.
 
 ```sh
-(umask 077; set -C; matara extension register com.example.tickets wss://tickets.example/matara -o json > tickets-registration.json)
+(umask 077; set -C; matara extension register com.example.tickets wss://tickets.example/matara --title Tickets -o json > tickets-registration.json)
 matara extension list -o text
 matara extension disable com.example.tickets
 matara extension enable com.example.tickets
 ```
 
-The registration result includes the key once. Give it to the Extension service so it can verify calls from Matara. `disable` turns an Extension off without removing it, so its key and WebSocket URL stay, and `enable` turns it on again. The Owner-only list, enable, disable and remove commands show the identifier, WebSocket URL, whether it is enabled and the registration time. These commands and Floor Extension status accept `-o json|text`.
+The registration result includes the key once. Give it to the Extension service so it can verify calls from Matara. `disable` turns an Extension off without removing it, so its key, title and WebSocket URL stay, and `enable` turns it on again. The Owner-only list, enable, disable and remove commands show the identifier, title, WebSocket URL, whether it is enabled and the registration time. These commands and Floor Extension status accept `-o json|text`.
 
 Save this as `floors/tickets/floor.yaml`.
 

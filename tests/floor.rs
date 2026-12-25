@@ -151,12 +151,14 @@ async fn route(
             .into_response(),
         (Method::PUT, ["extensions", identifier]) => {
             let input = json_body();
-            assert_eq!(input.as_object().unwrap().len(), 1);
+            assert_eq!(input.as_object().unwrap().len(), 2);
+            let title = input["title"].as_str().unwrap();
             let websocket_url = input["websocket_url"].as_str().unwrap();
             f.registrations += 1;
             // Deliberately include an extra field on reads to exercise the CLI allowlist.
             let row = json!({
-                "identifier": identifier, "websocket_url": websocket_url, "enabled": true,
+                "identifier": identifier, "title": title, "websocket_url": websocket_url,
+                "enabled": true,
                 "registered_at": TIMESTAMP,
                 "key": format!("test-key-{}", f.registrations)
             });
@@ -1106,6 +1108,8 @@ fn extension_registry_and_status_page_with_one_time_key_output() {
         "register",
         "com.example.tickets",
         "wss://tickets.example/matara",
+        "--title",
+        "Tickets",
     ];
     let first = success(matara(&url, &register));
     assert!(
@@ -1123,6 +1127,8 @@ fn extension_registry_and_status_page_with_one_time_key_output() {
             "register",
             "com.example.backup",
             "ws://backup.example",
+            "--title",
+            "Backup",
         ],
     ));
 
@@ -1133,6 +1139,7 @@ fn extension_registry_and_status_page_with_one_time_key_output() {
     assert_eq!(rows[1]["identifier"], "com.example.tickets");
     assert!(rows.iter().all(|row| row.get("key").is_none()));
 
+    assert_eq!(rows[1]["title"], "Tickets");
     assert_eq!(rows[1]["websocket_url"], "wss://tickets.example/matara");
     assert_eq!(rows[1]["enabled"], true);
 
@@ -1144,14 +1151,16 @@ fn extension_registry_and_status_page_with_one_time_key_output() {
     assert!(off["data"].get("key").is_none());
     let text = matara(&url, &["extension", "list", "-o", "text"]);
     assert!(
-        stdout(&text).contains("com.example.tickets\twss://tickets.example/matara\tdisabled\t")
+        stdout(&text)
+            .contains("com.example.tickets\tTickets\twss://tickets.example/matara\tdisabled\t")
     );
     let on = matara(
         &url,
         &["extension", "enable", "com.example.tickets", "-o", "text"],
     );
     assert!(
-        stdout(&on).starts_with("com.example.tickets\twss://tickets.example/matara\tenabled\t")
+        stdout(&on)
+            .starts_with("com.example.tickets\tTickets\twss://tickets.example/matara\tenabled\t")
     );
     let unknown = matara(&url, &["extension", "enable", "com.example.unknown"]);
     assert!(!unknown.status.success() && stderr(&unknown).contains("404"));

@@ -16,6 +16,7 @@ use crate::{
 #[derive(Deserialize, Serialize)]
 struct Metadata {
     identifier: String,
+    title: String,
     websocket_url: String,
     enabled: bool,
     registered_at: String,
@@ -24,8 +25,9 @@ struct Metadata {
 impl Metadata {
     fn text(&self) -> String {
         format!(
-            "{}\t{}\t{}\t{}",
+            "{}\t{}\t{}\t{}\t{}",
             printable(&self.identifier),
+            printable(&self.title),
             printable(&self.websocket_url),
             if self.enabled { "enabled" } else { "disabled" },
             printable(&self.registered_at)
@@ -51,8 +53,9 @@ pub fn run(client: &Client, command: &ExtensionCommand, output: Output) -> Resul
         ExtensionCommand::Register {
             identifier,
             websocket_url,
+            title,
         } => {
-            let row = register(client, identifier, websocket_url)?;
+            let row = register(client, identifier, title, websocket_url)?;
             match output {
                 Output::Json => println!("{}", json!({ "data": row })),
                 Output::Text => println!("{}\t{}", row.metadata.text(), printable(&row.key)),
@@ -141,10 +144,11 @@ fn registrations(client: &Client) -> Result<Vec<Metadata>, String> {
 fn register(
     client: &Client,
     identifier: &str,
+    title: &str,
     websocket_url: &str,
 ) -> Result<Registration, String> {
     let path = registry_path(identifier)?;
-    let body = json!({ "websocket_url": websocket_url });
+    let body = json!({ "title": title, "websocket_url": websocket_url });
     write(client, Method::PUT, &path, Some(&body), "register")
 }
 
@@ -196,6 +200,9 @@ fn extension_error(action: &str, error: Error) -> String {
                     .any(|(field, _, _)| field == "/websocket_url") =>
                 {
                     ": WebSocket URL must be a ws:// or wss:// URL with a host"
+                }
+                422 if p.fields.iter().any(|(field, _, _)| field == "/title") => {
+                    ": title must be 1 to 200 characters"
                 }
                 422 if p.fields.iter().any(|(field, _, _)| field == "/identifier") => {
                     ": identifier must be a lowercase reverse-domain name"
