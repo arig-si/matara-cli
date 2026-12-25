@@ -1,10 +1,8 @@
 //! `matara wo show` and `matara wo list`: a Work Order at a glance, in plain words. Everything shown is read
-//! from Matara's API, including open Asks, waiting ApprovalRequests and History. The watch view draws again
-//! at each poll.
+//! from Matara's API, including open Asks and History. The watch view draws again at each poll.
 
 use std::{
-    collections::{HashMap, HashSet},
-    fmt::Write as _,
+    collections::HashMap,
     io::{IsTerminal, Write},
     thread::sleep,
     time::Duration,
@@ -20,7 +18,7 @@ use crate::{
     create::{self, Sourced},
     money,
     term::printable,
-    work_order::{ApprovalRequest, open_asks, order, root_id, root_item, runs, waiting_approvals},
+    work_order::{open_asks, order, root_id, root_item},
 };
 
 /// How often `--watch` reads the Work Order again.
@@ -96,32 +94,23 @@ pub struct Snapshot {
     pub items: Vec<Value>,
     pub fixed: Fixed,
     pub asks: Vec<Value>,
-    /// The Work Items with an ApprovalRequest waiting.
-    pub approval_waiting: HashSet<String>,
-    /// The latest events that matter, newest first: the work History and the approval History together.
+    /// The latest History events, newest first.
     pub events: Vec<Value>,
 }
 
-/// Reads the Work Order, tree, Runs, Asks, waiting ApprovalRequests and recent History. Revision metadata and the
-/// names of History's users are fetched once.
+/// Reads the Work Order, tree, Asks and recent History. Revision metadata and the names of History's users are
+/// fetched once.
 pub fn fetch(client: &Client, id: &str, fixed: &mut Option<Fixed>) -> Result<Snapshot, Error> {
     let wo = order(client, id)?;
     let path = format!("/orders/{}", encode(id));
     let root = root_id(&wo).map_err(Error::Unreachable)?.to_owned();
-    let mut items = tree_order(client.list(&format!("{path}/items"))?, &root);
-    let mut runs = runs(client, id)?;
-    for item in &mut items {
-        item["run"] = runs.remove(&text(item, "id")).unwrap_or(Value::Null);
-    }
+    let items = tree_order(client.list(&format!("{path}/items"))?, &root);
     let asks = open_asks(client, id, false)?;
-    let approval_waiting = waiting_approvals(client, id)?
-        .into_iter()
-        .map(|a| a.work_item_id)
-        .collect();
-    let mut events = recent(client, &path, "history")?;
-    events.extend(recent(client, &path, "approval-history")?);
-    events.sort_by_key(|e| std::cmp::Reverse((text(e, "at"), e["seq"].as_i64())));
-    events.truncate(RECENT_READ);
+    let mut response = client.get(&format!("{path}/history?order=desc&limit={RECENT_READ}"))?;
+    let events: Vec<Value> = response["data"]
+        .as_array_mut()
+        .map(std::mem::take)
+        .unwrap_or_default();
     let fixed = fixed.get_or_insert_with(|| revision_metadata(client, &wo));
     for event in &events {
         let actor = &event["actor"];
@@ -138,14 +127,8 @@ pub fn fetch(client: &Client, id: &str, fixed: &mut Option<Fixed>) -> Result<Sna
         items,
         fixed: fixed.clone(),
         asks,
-        approval_waiting,
         events,
     })
-}
-
-fn recent(client: &Client, path: &str, history: &str) -> Result<Vec<Value>, Error> {
-    let response = client.get(&format!("{path}/{history}?order=desc&limit={RECENT_READ}"))?;
-    Ok(response["data"].as_array().cloned().unwrap_or_default())
 }
 
 /// A user's email. Matara shows a user only to Owners, Admins and that user, so for anyone else the name is the id.
@@ -254,7 +237,6 @@ pub struct Line {
     pub own_spend_nano: i64,
     pub sent_back: i64,
     pub pushed_back: i64,
-    pub activity: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -262,8 +244,6 @@ pub struct Trouble {
     pub item: String,
     pub station: String,
     pub what: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub setup_output: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -322,170 +302,33 @@ fn state_words(item: &Value, root: bool) -> (&'static str, &'static str) {
     }
 }
 
-/// Whether the session report belongs to the current run: an older one is a late report of an earlier start and says
-/// nothing about now.
-fn current_session(run: &Value) -> Option<&Value> {
-    let s = run.get("session").filter(|s| s.is_object())?;
-    (s["run"] == run["number"]).then_some(s)
-}
-
-fn from_older_run(run: &Value) -> bool {
-    run["state"]["run"].as_i64() < run["number"].as_i64()
-}
-
-fn blocked_for(item: &Value, reason: &str) -> bool {
-    open_blockers(item).iter().any(|b| b["reason"] == reason)
-}
-
-fn run_words(item: &Value, now: DateTime<Utc>) -> Option<String> {
-    let blocked = !open_blockers(item).is_empty();
-    let run = &item["run"];
-    let state = &run["state"];
-    if !state.is_object() {
-        return (!blocked).then(|| "starting: no runner has reported yet".to_owned());
-    }
-    if from_older_run(run) {
-        return (!blocked).then(|| "starting: the new run has not reported yet".to_owned());
-    }
-    match text(state, "value").as_str() {
-        "running" if run["session"]["status"] == "gave_up" && blocked_for(item, "gave_up") => None,
-        "running" => session_words(run, now),
-        value @ ("suspended" | "stopped") => {
-            let reason = shown(state, "reason");
-            let reason = if reason.is_empty() {
-                String::new()
-            } else {
-                format!(": {}", short(&reason, 80))
-            };
-            let for_ = secs(when(state, "since"), now)
-                .map(|n| format!(" for {}", span(n)))
-                .unwrap_or_default();
-            Some(format!("its runner is {value}{for_}{reason}"))
-        }
-        _ => None,
-    }
-}
-
-/// What the agent last reported. A report is only repeated when it changes, so its age is how long the agent has
-/// been in that status, not a sign of silence.
-fn session_words(run: &Value, now: DateTime<Utc>) -> Option<String> {
-    let s = current_session(run)?;
-    let for_ = secs(when(s, "since"), now)
-        .map(|n| format!("for {}", span(n)))
-        .unwrap_or_default();
-    let reason = text(s, "reason");
-    let reason = if reason.is_empty() {
-        String::new()
-    } else {
-        format!(": {}", short(&printable(&reason), 80))
-    };
-    Some(match text(s, "status").as_str() {
-        "working" => match s["turn"].as_i64() {
-            Some(t) => format!("agent is working, turn {t}, {for_} so far"),
-            None => format!("agent is working, {for_} so far"),
-        },
-        "idle" => format!("agent is between turns {for_}"),
-        "waiting" if s["waiting_for"] == "approval" => return None,
-        "waiting" => format!(
-            "agent is waiting for {} {for_}",
-            printable(&text(s, "waiting_for"))
-        ),
-        "retrying" => {
-            let count = s["retry"]
-                .as_i64()
-                .zip(s["retries"].as_i64())
-                .map(|(n, of)| format!(" ({n} of {of})"))
-                .unwrap_or_default();
-            format!("agent hit an error and is retrying{count}{reason}")
-        }
-        "gave_up" => format!("agent gave up{reason}"),
-        other => format!("agent: {}", printable(other)),
-    })
-}
-
-/// What Matara has recorded as wrong with an item: it is blocked, its runner crashed, or its runner waits for
-/// something. Nothing is judged here from ages or thresholds.
+/// The open Blockers of an item that has not ended.
 fn trouble_of(item: &Value, station: &str, now: DateTime<Utc>) -> Vec<Trouble> {
-    let state = text(item, "state");
-    if matches!(state.as_str(), "accepted" | "cancelled") {
+    if matches!(text(item, "state").as_str(), "accepted" | "cancelled") {
         return vec![];
     }
-    let mut out = Vec::new();
-    let mut record = |what, setup_output| {
-        out.push(Trouble {
-            item: shown(item, "title"),
-            station: station.to_owned(),
-            what,
-            setup_output,
-        });
-    };
-    let since = |v: &Value| {
-        secs(when(v, "since"), now)
-            .map(|n| format!(", since {} ago", span(n)))
-            .unwrap_or_default()
-    };
-    for blocker in open_blockers(item) {
-        let reason = text(blocker, "reason");
-        let detail = shown(blocker, "detail");
-        let detail = if detail.is_empty() {
-            String::new()
-        } else {
-            format!(" ({})", short(&detail, 160))
-        };
-        let age = secs(when(blocker, "raised_at"), now)
-            .map(|n| format!(", since {} ago", span(n)))
-            .unwrap_or_default();
-        let setup_output = item["run"]["setup_output"]
-            .as_str()
-            .filter(|tail| reason == "gave_up" && !tail.is_empty())
-            .map(str::to_owned);
-        record(
-            format!("blocked: {}{detail}{age}", blocker_why(&reason)),
-            setup_output,
-        );
-    }
-    let run = &item["run"];
-    let state = &run["state"];
-    let reason = shown(state, "reason");
-    let reason = if reason.is_empty() {
-        String::new()
-    } else {
-        format!(": {}", short(&reason, 160))
-    };
-    let value = if from_older_run(run) {
-        String::new()
-    } else {
-        text(state, "value")
-    };
-    match value.as_str() {
-        "crashed" if !blocked_for(item, "crashes") => record(
-            format!(
-                "its runner crashed ({} in a row){reason}{}",
-                state["crashes"].as_i64().unwrap_or(0),
-                since(state)
-            ),
-            None,
-        ),
-        "waiting" => record(
-            format!(
-                "its runner is waiting for {}{reason}{}",
-                shown(state, "waiting_for"),
-                since(state)
-            ),
-            None,
-        ),
-        _ => {}
-    }
-    if run["not_responding"].is_object() && !blocked_for(item, "not_responding") {
-        record(
-            format!(
-                "its runner is not responding{}",
-                since(&run["not_responding"])
-            ),
-            None,
-        );
-    }
-    out
+    open_blockers(item)
+        .into_iter()
+        .map(|blocker| {
+            let detail = shown(blocker, "detail");
+            let detail = if detail.is_empty() {
+                String::new()
+            } else {
+                format!(" ({})", short(&detail, 160))
+            };
+            let age = secs(when(blocker, "raised_at"), now)
+                .map(|n| format!(", since {} ago", span(n)))
+                .unwrap_or_default();
+            Trouble {
+                item: shown(item, "title"),
+                station: station.to_owned(),
+                what: format!(
+                    "blocked: {}{detail}{age}",
+                    blocker_why(&text(blocker, "reason"))
+                ),
+            }
+        })
+        .collect()
 }
 
 fn sentence(
@@ -517,17 +360,6 @@ fn sentence(
         .get(&text(e, "target_station_id"))
         .cloned()
         .unwrap_or_default();
-    let approval = |verb: &str, outcome: &str| {
-        let mut sentence = format!("{actor} {verb} {item}");
-        for detail in [first("tool_name").as_str(), outcome] {
-            if !detail.is_empty() {
-                sentence.push_str(" · ");
-                sentence.push_str(detail);
-            }
-        }
-        sentence.push('.');
-        sentence
-    };
     match text(e, "kind").as_str() {
         "submitted" => format!("{actor} submitted the Work Order."),
         "created" if !target.is_empty() => format!("{actor} handed {item} to {target}."),
@@ -558,22 +390,6 @@ fn sentence(
             reason if reason.is_empty() => format!("{actor} cleared the Blocker on {item}."),
             reason => format!("{actor} cleared the Blocker on {item}: {reason}"),
         },
-        "approval_request_raised" => approval("requested approval for", ""),
-        "approval_request_answered" => {
-            let action = shown(d, "action");
-            let label = match action.as_str() {
-                "allow_once" => "Allow once",
-                "allow_for_work_item" => "Allow for this Work Item",
-                "reject" => "Reject",
-                _ => &action,
-            };
-            approval("answered an approval request for", label)
-        }
-        "approval_request_closed" => approval(
-            "closed an approval request for",
-            &shown(d, "close_reason").replace('_', " "),
-        ),
-        "approval_untranslatable" => approval("made an untranslatable approval request for", ""),
         "budget_changed" => format!("{actor} changed the budget of {item}."),
         "repository_created" => {
             format!(
@@ -583,44 +399,6 @@ fn sentence(
         }
         other => format!("{actor}: {}", printable(other)),
     }
-}
-
-pub(crate) fn approval_wait_status(state: &str, status: String, waiting: bool) -> String {
-    match (waiting, state) {
-        (false, _) | (_, "accepted" | "cancelled") => status,
-        (true, "in_handoff" | "in_work") => "waiting for an approval".to_owned(),
-        (true, _) => format!("{status} · waiting for an approval"),
-    }
-}
-
-pub fn approval_heading(approval: &ApprovalRequest) -> String {
-    format!(
-        "ApprovalRequest {} · {} · {}",
-        printable(&approval.id),
-        printable(&approval.station_name),
-        printable(&approval.tool_name),
-    )
-}
-
-pub fn approval_details(approval: &ApprovalRequest) -> String {
-    let mut details = printable(&approval.title);
-    if let Some(reason) = &approval.reason {
-        details.push_str(&format!("\nReason: {}", printable(reason)));
-    }
-    let mut arguments = String::new();
-    for c in format!("{:#}", approval.arguments).chars() {
-        if c.is_control() && c != '\n' {
-            let _ = write!(arguments, "\\u{:04x}", u32::from(c));
-        } else {
-            arguments.push(c);
-        }
-    }
-    details.push_str(&format!(
-        "\nArguments:\n{}\nOffered actions: {}",
-        indent_block(&arguments, "  "),
-        printable(&approval.offered_actions.join(", ")),
-    ));
-    details
 }
 
 /// What a snapshot means, at `now`.
@@ -660,26 +438,13 @@ pub fn analyze(s: &Snapshot, now: DateTime<Utc>) -> Report {
         let has_trouble = !found.is_empty();
         trouble.extend(found);
         let attempt = i["attempt"].as_i64().unwrap_or(1);
-        let activity = if final_ || only_item_blocked {
-            None
-        } else if !s.approval_waiting.contains(&text(i, "id"))
-            && matches!(st.as_str(), "in_handoff" | "in_work")
-        {
-            run_words(i, now)
-        } else {
-            None
-        };
         items.push(Line {
             id: text(i, "id"),
             depth: i["depth"].as_i64().unwrap_or(0),
             station,
             title: shown(i, "title"),
             state: st.clone(),
-            status: approval_wait_status(
-                &st,
-                if only_item_blocked { "blocked" } else { plain }.to_owned(),
-                s.approval_waiting.contains(&text(i, "id")),
-            ),
+            status: if only_item_blocked { "blocked" } else { plain }.to_owned(),
             mark: if only_item_blocked || has_trouble && !final_ {
                 "!".to_owned()
             } else {
@@ -697,7 +462,6 @@ pub fn analyze(s: &Snapshot, now: DateTime<Utc>) -> Report {
             own_spend_nano: nano(i, "own_spend_nano"),
             sent_back: (attempt - 1).max(0),
             pushed_back: i["push_back_count"].as_i64().unwrap_or(0).max(0),
-            activity,
         });
     }
     let recent: Vec<Recent> = s
@@ -713,12 +477,11 @@ pub fn analyze(s: &Snapshot, now: DateTime<Utc>) -> Report {
         .collect();
 
     let waiting_ask = s.asks.iter().any(|q| q["wait"].as_bool().unwrap_or(false));
-    let approval_waiting = !s.approval_waiting.is_empty();
     let status = match state.as_str() {
         "accepted" => "accepted: done".to_owned(),
         "cancelled" => "cancelled".to_owned(),
         _ if only_item_blocked => "blocked".to_owned(),
-        _ if waiting_ask && !approval_waiting => "waiting for an answer".to_owned(),
+        _ if waiting_ask => "waiting for an answer".to_owned(),
         "in_handoff" => "the Floor is reading the request".to_owned(),
         "in_work" if !s.asks.is_empty() => "being worked on with an open Ask".to_owned(),
         "in_work" => "being worked on".to_owned(),
@@ -727,7 +490,6 @@ pub fn analyze(s: &Snapshot, now: DateTime<Utc>) -> Report {
         "paused" => "paused: the budget ran out".to_owned(),
         other => printable(other),
     };
-    let status = approval_wait_status(&state, status, approval_waiting);
     let submitted = when(own, "created_at");
     Report {
         id,
@@ -835,14 +597,11 @@ pub fn render(r: &Report) -> String {
             i.station,
             facts.join(" · ")
         ));
-        if let Some(a) = &i.activity {
-            o.push_str(&format!("  {pad}    {a}\n"));
-        }
     }
 
     o.push_str("\nTrouble\n");
     if r.trouble.is_empty() {
-        o.push_str("  None recorded: nothing is blocked, crashed or waiting.\n");
+        o.push_str("  None recorded: nothing is blocked.\n");
     }
     for t in &r.trouble {
         let who = if t.station.is_empty() {
@@ -851,10 +610,6 @@ pub fn render(r: &Report) -> String {
             format!("{}, ", t.station)
         };
         o.push_str(&format!("  ! {who}“{}”: {}\n", short(&t.item, 40), t.what));
-        if let Some(tail) = &t.setup_output {
-            o.push_str("    Setup output:\n");
-            let _ = writeln!(o, "{}", indent_block(&printable(tail), "    "));
-        }
     }
 
     o.push_str("\nRecent\n");
@@ -1085,38 +840,17 @@ mod tests {
         assert_eq!(short("abcdefghij", 5), "abcd…");
     }
 
-    fn run_state(value: &str) -> Value {
-        json!({"value": value, "run": 1, "since": "2026-11-28T13:00:01Z", "crashes": 0,
-               "reason": null, "waiting_for": null})
-    }
-
-    fn session(status: &str) -> Value {
-        json!({"status": status, "run": 1, "turn": 2, "since": "2026-11-28T13:59:00Z",
-               "reason": null, "retry": null, "retries": null, "until": null, "waiting_for": null})
-    }
-
     fn item(state: &str) -> Value {
         json!({"id": "i1", "title": "Build it", "state": state, "attempt": 1, "own_spend_nano": "0",
                "station_id": "s1", "depth": 1,
                "state_changed_at": "2026-11-28T13:00:00Z", "created_at": "2026-11-28T12:00:00Z",
-               "blockers": [], "setup_output": null,
-               "run": {"number": 1, "state": run_state("running"), "session": session("working"),
-                       "heard": {"at": "2026-11-28T13:59:00Z", "run": 1}, "not_responding": null,
-                       "silences": 0, "parked_since": null}})
+               "blockers": []})
     }
 
     fn blocker(reason: &str, raised_at: &str) -> Value {
         json!({"id": "blk_01jd0000000000000000000000", "item_id": "i1", "reason": reason,
                "detail": "setup failed", "raised_by": "runtime", "raised_at": raised_at,
                "cleared_at": null})
-    }
-
-    fn waiting() -> Value {
-        let mut state = run_state("waiting");
-        state["waiting_for"] = json!("image");
-        state["reason"] = json!("pull failed");
-        state["since"] = json!("2026-11-28T13:50:00Z");
-        state
     }
 
     #[test]
@@ -1134,88 +868,17 @@ mod tests {
             blocker("crashes", "2026-11-28T12:00:00Z"),
             cleared
         ]);
-        i["run"]["setup_output"] = json!("boom");
         let t = trouble_of(&i, "builder", now());
         assert_eq!(t.len(), 2, "{t:?}");
         assert_eq!(
             t[0].what,
             "blocked: its runner kept crashing (setup failed), since 2 h 00 min ago"
         );
-        assert!(t[0].setup_output.is_none());
         assert!(t[1].what.starts_with("blocked: its agent gave up"), "{t:?}");
-        assert_eq!(t[1].setup_output.as_deref(), Some("boom"));
     }
 
     #[test]
-    fn says_each_cause_once() {
-        let raised = "2026-11-28T13:00:00Z";
-        let mut i = item("in_work");
-        i["run"]["state"] = run_state("crashed");
-        i["blockers"] = json!([blocker("crashes", raised)]);
-        assert_eq!(trouble_of(&i, "builder", now()).len(), 1);
-
-        let mut i = item("in_work");
-        i["run"]["not_responding"] =
-            json!({"run": 1, "since": raised, "heard_at": "2026-11-28T13:00:00Z"});
-        i["blockers"] = json!([blocker("not_responding", raised)]);
-        assert_eq!(trouble_of(&i, "builder", now()).len(), 1);
-
-        let mut i = item("in_work");
-        i["run"]["session"] = session("gave_up");
-        assert_eq!(run_words(&i, now()).as_deref(), Some("agent gave up"));
-        i["blockers"] = json!([blocker("gave_up", raised)]);
-        assert_eq!(run_words(&i, now()), None);
-    }
-
-    #[test]
-    fn ignores_what_an_older_run_reported() {
-        for state in [run_state("crashed"), waiting()] {
-            let mut i = item("in_work");
-            i["run"]["number"] = json!(2);
-            i["run"]["state"] = state;
-            assert!(trouble_of(&i, "builder", now()).is_empty());
-        }
-    }
-
-    #[test]
-    fn counts_retries_only_when_reported() {
-        let mut i = item("in_work");
-        i["run"]["session"] = session("retrying");
-        assert_eq!(
-            run_words(&i, now()).as_deref(),
-            Some("agent hit an error and is retrying")
-        );
-        i["run"]["session"]["retry"] = json!(1);
-        i["run"]["session"]["retries"] = json!(3);
-        assert_eq!(
-            run_words(&i, now()).as_deref(),
-            Some("agent hit an error and is retrying (1 of 3)")
-        );
-    }
-
-    #[test]
-    fn finds_what_is_wrong_with_a_run() {
-        let mut i = item("in_work");
-        i["run"]["state"] = waiting();
-        let t = trouble_of(&i, "builder", now());
-        assert_eq!(t.len(), 1);
-        assert!(
-            t[0].what
-                .contains("waiting for image: pull failed, since 10 min ago"),
-            "{t:?}"
-        );
-
-        let mut i = item("in_work");
-        i["run"]["not_responding"] =
-            json!({"run": 1, "since": "2026-11-28T13:55:00Z", "heard_at": null});
-        let t = trouble_of(&i, "builder", now());
-        assert_eq!(t[0].what, "its runner is not responding, since 5 min ago");
-
-        let mut i = item("in_work");
-        i["run"]["session"]["since"] = json!("2026-11-28T13:00:00Z");
-        let t = trouble_of(&i, "builder", now());
-        assert!(t.is_empty(), "a long quiet turn is not trouble: {t:?}");
-
+    fn an_ended_item_has_no_trouble() {
         let mut i = item("accepted");
         i["blockers"] = json!([blocker("gave_up", "2026-11-28T13:00:00Z")]);
         assert!(trouble_of(&i, "builder", now()).is_empty());
@@ -1257,10 +920,6 @@ mod tests {
             "blocker_raised",
             "blocker_cleared",
             "repository_created",
-            "approval_request_raised",
-            "approval_request_answered",
-            "approval_request_closed",
-            "approval_untranslatable",
         ] {
             let said = said(kind, json!({}));
             assert_ne!(said, format!("Ada: {kind}"));
@@ -1300,48 +959,6 @@ mod tests {
         assert_eq!(
             said("repository_created", json!({"name": "site"})),
             "Ada created the repository site for “Build it”."
-        );
-        assert_eq!(
-            said(
-                "approval_untranslatable",
-                json!({"tool_name": "write_file"})
-            ),
-            "Ada made an untranslatable approval request for “Build it” · write_file."
-        );
-    }
-
-    #[test]
-    fn describes_the_run() {
-        let words = |i: &Value| run_words(i, now());
-        assert_eq!(
-            words(&item("in_work")).as_deref(),
-            Some("agent is working, turn 2, for 1 min so far")
-        );
-
-        for value in ["suspended", "stopped"] {
-            let mut i = item("in_work");
-            i["run"]["state"]["value"] = json!(value);
-            assert_eq!(words(&i), Some(format!("its runner is {value} for 59 min")));
-        }
-
-        let unreported = json!({"number": 1, "state": null, "session": null, "heard": null,
-                                "not_responding": null, "silences": 0, "parked_since": null});
-        for run in [json!(null), unreported] {
-            let mut i = item("in_work");
-            i["run"] = run;
-            assert_eq!(
-                words(&i).as_deref(),
-                Some("starting: no runner has reported yet")
-            );
-            i["blockers"] = json!([blocker("gave_up", "2026-11-28T13:00:00Z")]);
-            assert_eq!(words(&i), None);
-        }
-
-        let mut i = item("in_work");
-        i["run"]["number"] = json!(2);
-        assert_eq!(
-            words(&i).as_deref(),
-            Some("starting: the new run has not reported yet")
         );
     }
 }

@@ -268,13 +268,11 @@ pub enum WorkOrderCommand {
     /// List the Work Orders, newest first
     #[command(after_help = LIST_HELP)]
     List(ListArgs),
-    /// Follow a Work Order and answer its Asks and ApprovalRequests
+    /// Follow a Work Order and answer its Asks
     #[command(after_help = RESUME_EXAMPLE)]
     Resume(ResumeArgs),
     /// Answer an Ask and exit
     Answer(AnswerArgs),
-    /// Answer an ApprovalRequest with one of its offered actions and exit
-    AnswerApproval(AnswerApprovalArgs),
     /// Retry a blocked Work Item
     Retry(RetryArgs),
     /// Add budget to a Work Order or Work Item
@@ -297,9 +295,8 @@ pub enum WorkOrderCommand {
 
 const SHOW_HELP: &str = "\
 Reads Matara and tells, in plain words: the state and what to run next, the spend of the budget, the commitment
-the Floor made, each item of the plan with its Station, state, time and spend (and what its agent last reported
-while it works), trouble (blocked, crashed,
-waiting for infrastructure, quiet agents) and the latest events. Text is the default; -o json gives the same as data.
+the Floor made, each item of the plan with its Station, state, time and spend, its open Blockers and the latest
+events. Text is the default; -o json gives the same as data.
 --watch draws it again every two seconds, until the Work Order ends.
 
 Example:
@@ -441,9 +438,8 @@ pub struct AmendArgs {
 }
 
 const RESUME_EXAMPLE: &str = "\
-Shows the Work Order's state, spend, open Asks and waiting ApprovalRequests until it ends or needs a review
-or amendment. Type an Ask's number to answer it, or an ApprovalRequest's choice (a1, a2, …), then one of
-its offered actions. Ctrl-C detaches and leaves the Work Order as it is.
+Shows the Work Order's state, spend and open Asks until it ends or needs a review or amendment. Type an Ask's
+number to answer it. Ctrl-C detaches and leaves the Work Order as it is.
 
 Example:
   matara wo resume 00000000-0000-7000-8000-000012345678";
@@ -469,15 +465,6 @@ pub struct AnswerArgs {
     /// Send the answer from a UTF-8 file as written
     #[arg(long, value_name = "FILE")]
     pub file: Option<PathBuf>,
-}
-
-#[derive(Debug, Args)]
-pub struct AnswerApprovalArgs {
-    #[arg(value_name = "APPROVAL_REQUEST_ID")]
-    pub id: String,
-
-    /// One of the offered wire actions displayed by show or resume
-    pub action: String,
 }
 
 #[derive(Debug, Args)]
