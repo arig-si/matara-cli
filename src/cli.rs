@@ -132,10 +132,13 @@ pub enum ExtensionCommand {
         /// The ws:// or wss:// URL Matara connects to
         #[arg(value_name = "WEBSOCKET_URL")]
         websocket_url: String,
+        /// The name Matara shows for the Extension
+        #[arg(long, value_name = "TITLE")]
+        title: String,
     },
     /// List registered Extensions
     List,
-    /// Turn a registered Extension on, keeping its key and URL
+    /// Turn a registered Extension on, keeping its key, title and URL
     Enable {
         #[arg(value_name = "IDENTIFIER")]
         identifier: String,
