@@ -1,10 +1,7 @@
 //! A Work Order as written: a Markdown file with optional YAML front matter, or a folder holding `work-order.md`
 //! and `inputs/`.
 
-use std::{
-    collections::HashMap,
-    path::{Path, PathBuf},
-};
+use std::path::{Path, PathBuf};
 
 use reqwest::Method;
 use serde::Deserialize;
@@ -200,39 +197,6 @@ pub fn answer_ask(client: &Client, ask_id: &str, answer: &str) -> Result<(), Err
     Ok(())
 }
 
-#[derive(Clone, Deserialize, PartialEq)]
-pub struct ApprovalRequest {
-    pub id: String,
-    pub station_name: String,
-    pub tool_name: String,
-    pub title: String,
-    pub arguments: Value,
-    pub reason: Option<String>,
-    pub work_item_id: String,
-    pub offered_actions: Vec<String>,
-}
-
-pub fn waiting_approvals(client: &Client, order_id: &str) -> Result<Vec<ApprovalRequest>, Error> {
-    client
-        .list(&format!(
-            "/approval-requests?work_order_id={}",
-            encode(order_id)
-        ))?
-        .into_iter()
-        .map(|record| {
-            serde_json::from_value(record).map_err(|e| {
-                Error::Unreachable(format!("invalid ApprovalRequest from Matara: {e}"))
-            })
-        })
-        .collect()
-}
-
-pub fn answer_approval(client: &Client, id: &str, action: &str) -> Result<Value, Error> {
-    let path = format!("/approval-requests/{}/answer", encode(id));
-    let (_, mut response) = client.write(Method::PUT, &path, Some(&json!({ "action": action })))?;
-    Ok(response["data"].take())
-}
-
 pub fn item_action(
     client: &Client,
     item_id: &str,
@@ -252,15 +216,6 @@ pub fn open_asks(client: &Client, id: &str, for_me: bool) -> Result<Vec<Value>, 
         "state=open"
     };
     client.list(&format!("/orders/{}/asks?{query}", encode(id)))
-}
-
-/// The current Run of each Work Item of the Work Order that has one, by Work Item id.
-pub fn runs(client: &Client, id: &str) -> Result<HashMap<String, Value>, Error> {
-    Ok(client
-        .list(&format!("/orders/{}/runs", encode(id)))?
-        .into_iter()
-        .filter_map(|run| Some((run["work_item_id"].as_str()?.to_owned(), run)))
-        .collect())
 }
 
 /// Events of this kind for the Work Order's own item, oldest first.

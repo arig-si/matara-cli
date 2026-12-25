@@ -54,13 +54,11 @@ fn uploads_folder_inputs_and_monitors_by_default() {
                 "root_work_item":{"id":"root","title":"Title","state":"in_review",
                     "budget_nano":5_000_000_000i64}
             })),
-            ("GET", "/rest/v1/orders/order/runs?limit=100") => ok(json!([])),
             ("GET", "/rest/v1/items/root") => ok(json!({"id":"root","result":"Done."})),
             (
                 "GET",
                 "/rest/v1/orders/order/asks?state=open&addressed_to=me&limit=100"
-                | "/rest/v1/revisions/rev/stations?limit=100"
-                | "/rest/v1/approval-requests?work_order_id=order&limit=100",
+                | "/rest/v1/revisions/rev/stations?limit=100",
             ) => ok(json!([])),
             _ => panic!("unexpected {method} {uri}"),
         }
