@@ -52,7 +52,7 @@ fn uploads_folder_inputs_and_monitors_by_default() {
             ("GET", "/rest/v1/orders/order") => ok(json!({
                 "id":"order","root_work_item_id":"root","revision_id":"rev","floor_id":"floor",
                 "root_work_item":{"id":"root","title":"Title","state":"in_review",
-                    "budget_nano":5_000_000_000i64}
+                    "budget_nano":5_000_000_000i64,"spent_nano":0}
             })),
             ("GET", "/rest/v1/items/root") => ok(json!({"id":"root","result":"Done."})),
             (

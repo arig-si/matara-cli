@@ -16,19 +16,11 @@ use crate::{
     cli::Output,
     money,
     term::printable,
-    work_order::{item_action, order, root_events, root_id, root_item},
+    work_order::{item_action, order, required_nano, root_events, root_id, root_item},
 };
 
 fn text(v: &Value, k: &str) -> String {
     v.get(k).and_then(Value::as_str).unwrap_or("").to_owned()
-}
-
-fn nano(v: &Value, k: &str) -> i64 {
-    match v.get(k) {
-        Some(Value::String(s)) => s.parse().unwrap_or(0),
-        Some(n) => n.as_i64().unwrap_or(0),
-        None => 0,
-    }
 }
 
 fn pretty(v: &Value) -> String {
@@ -364,12 +356,15 @@ pub fn act(
 ) -> Result<(), String> {
     let wo = order(client, id).map_err(|e| e.to_string())?;
     let root = root_id(&wo)?;
+    let own = root_item(&wo);
+    let spent = required_nano(own, "spent_nano")?;
+    let budget = required_nano(own, "budget_nano")?;
     let item = client
         .get(&format!("/items/{}", encode(root)))
         .map_err(|e| e.to_string())?;
     let item = &item["data"];
     let round = item["attempt"].as_i64().unwrap_or(1);
-    eprintln!("Work Order  {}", printable(&text(root_item(&wo), "title")));
+    eprintln!("Work Order  {}", printable(&text(own, "title")));
     eprintln!("Round       {round}");
     if action == "amend" && item["state"] == "pushed_back" {
         let events = root_events(client, id, root, "pushed_back").map_err(|e| e.to_string())?;
@@ -385,8 +380,8 @@ pub fn act(
     }
     eprintln!(
         "Spent       {} of {}",
-        money::dollars_and_cents(nano(root_item(&wo), "spent_nano")),
-        money::dollars_and_cents(nano(root_item(&wo), "budget_nano"))
+        money::dollars_and_cents(spent),
+        money::dollars_and_cents(budget)
     );
     if let Some(reason) = body["reason"].as_str() {
         eprintln!("Reason      {}", printable(reason));
