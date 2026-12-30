@@ -13,7 +13,8 @@ fn sends_root_actions_even_when_the_snapshot_has_a_different_state() {
     let url = server(|method, uri, body| match (method, uri) {
         ("GET", "/rest/v1/orders/order") => ok(json!({
             "id":"order","root_work_item_id":"root",
-            "root_work_item":{"id":"root","title":"Example","state":"in_work"}
+            "root_work_item":{"id":"root","title":"Example","state":"in_work",
+                "budget_nano":1_000_000_000,"spent_nano":0}
         })),
         ("GET", "/rest/v1/items/root") => ok(json!({"id":"root","state":"in_work","attempt":1})),
         ("POST", path) => {

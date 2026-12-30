@@ -176,6 +176,13 @@ pub fn root_item(order: &Value) -> &Value {
     &order["root_work_item"]
 }
 
+pub fn required_nano(item: &Value, field: &str) -> Result<i64, String> {
+    item.get(field)
+        .ok_or_else(|| format!("Matara returned no {field} for the Work Item"))?
+        .as_i64()
+        .ok_or_else(|| format!("Matara returned an invalid {field}: expected a JSON integer"))
+}
+
 pub fn root_id(order: &Value) -> Result<&str, String> {
     order["root_work_item_id"]
         .as_str()

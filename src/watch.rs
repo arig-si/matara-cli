@@ -14,7 +14,7 @@ use crate::{
     money,
     show::{WATCH_EVERY, blocker_why, indent_block as indent, open_blockers, station_names},
     term::printable,
-    work_order::{answer_ask, open_asks, order, root_events, root_item},
+    work_order::{answer_ask, open_asks, order, required_nano, root_events, root_item},
 };
 
 #[derive(PartialEq)]
@@ -129,8 +129,8 @@ fn fetch(
         id: id.to_owned(),
         title: printable(text(own, "title")),
         state: state.to_owned(),
-        budget_nano: own["budget_nano"].as_i64().unwrap_or_default(),
-        spent_nano: own["spent_nano"].as_i64().unwrap_or_default(),
+        budget_nano: required_nano(own, "budget_nano").map_err(Error::Unreachable)?,
+        spent_nano: required_nano(own, "spent_nano").map_err(Error::Unreachable)?,
         asks: asks
             .iter()
             .map(|q| Ask {

@@ -18,7 +18,7 @@ use crate::{
     create::{self, Sourced},
     money,
     term::printable,
-    work_order::{open_asks, order, root_id, root_item},
+    work_order::{open_asks, order, required_nano, root_id, root_item},
 };
 
 /// How often `--watch` reads the Work Order again.
@@ -60,14 +60,6 @@ pub(crate) fn blocker_why(reason: &str) -> String {
         "not_responding" => "its runner stopped responding".to_owned(),
         "image_incompatible" => "its Station image is incompatible".to_owned(),
         _ => short(&printable(reason), 110),
-    }
-}
-
-fn nano(v: &Value, k: &str) -> i64 {
-    match v.get(k) {
-        Some(Value::String(s)) => s.parse().unwrap_or(0),
-        Some(n) => n.as_i64().unwrap_or(0),
-        None => 0,
     }
 }
 
@@ -402,7 +394,7 @@ fn sentence(
 }
 
 /// What a snapshot means, at `now`.
-pub fn analyze(s: &Snapshot, now: DateTime<Utc>) -> Report {
+pub fn analyze(s: &Snapshot, now: DateTime<Utc>) -> Result<Report, String> {
     let wo = &s.wo;
     let id = text(wo, "id");
     let own = root_item(wo);
@@ -410,8 +402,8 @@ pub fn analyze(s: &Snapshot, now: DateTime<Utc>) -> Report {
     let state = text(own, "state");
     let blocked = !open_blockers(own).is_empty();
     let only_item_blocked = s.items.len() == 1 && visibly_blocked(&state, blocked);
-    let budget = nano(own, "budget_nano");
-    let spent = nano(own, "spent_nano");
+    let budget = required_nano(own, "budget_nano")?;
+    let spent = required_nano(own, "spent_nano")?;
     let name_of = |sid: &str| {
         s.fixed
             .stations
@@ -459,7 +451,7 @@ pub fn analyze(s: &Snapshot, now: DateTime<Utc>) -> Report {
             } else {
                 None
             },
-            own_spend_nano: nano(i, "own_spend_nano"),
+            own_spend_nano: required_nano(i, "own_spend_nano")?,
             sent_back: (attempt - 1).max(0),
             pushed_back: i["push_back_count"].as_i64().unwrap_or(0).max(0),
         });
@@ -491,7 +483,7 @@ pub fn analyze(s: &Snapshot, now: DateTime<Utc>) -> Report {
         other => printable(other),
     };
     let submitted = when(own, "created_at");
-    Report {
+    Ok(Report {
         id,
         title: shown(own, "title"),
         settled: matches!(state.as_str(), "accepted" | "cancelled"),
@@ -512,7 +504,7 @@ pub fn analyze(s: &Snapshot, now: DateTime<Utc>) -> Report {
         items,
         trouble,
         recent,
-    }
+    })
 }
 
 fn clock(rfc: &str) -> String {
@@ -665,7 +657,7 @@ pub fn show(client: &Client, args: &ShowArgs, output: Output) -> Result<(), Stri
         let report = match fetch(client, id, &mut fixed) {
             Ok(s) => {
                 failures = 0;
-                analyze(&s, Utc::now())
+                analyze(&s, Utc::now())?
             }
             Err(e) if args.watch && !first => {
                 failures += 1;
@@ -775,13 +767,14 @@ pub fn list(client: &Client, args: &ListArgs, output: Output) -> Result<(), Stri
                 .iter()
                 .map(|w| {
                     let r = root_item(w);
-                    json!({
+                    Ok(json!({
                         "id": w["id"], "title": r["title"], "state": list_state(w),
-                        "budget_nano": r["budget_nano"], "spent_nano": r["spent_nano"],
+                        "budget_nano": required_nano(r, "budget_nano")?,
+                        "spent_nano": required_nano(r, "spent_nano")?,
                         "created_at": r["created_at"], "floor_id": w["floor_id"],
-                    })
+                    }))
                 })
-                .collect();
+                .collect::<Result<_, String>>()?;
             emit(&format!(
                 "{}\n",
                 serde_json::to_string_pretty(&json!({"work_orders": trimmed, "more": more}))
@@ -800,8 +793,8 @@ pub fn list(client: &Client, args: &ListArgs, output: Output) -> Result<(), Stri
                 emit(&format!(
                     "{:<17}  {:>8} of {:<8}  {:<15}  {}  {}\n",
                     list_words(list_state(w).unwrap_or_default()),
-                    money::dollars_and_cents(nano(r, "spent_nano")),
-                    money::dollars_and_cents(nano(r, "budget_nano")),
+                    money::dollars_and_cents(required_nano(r, "spent_nano")?),
+                    money::dollars_and_cents(required_nano(r, "budget_nano")?),
                     age,
                     short(&shown(r, "title"), 60),
                     shown(w, "id"),
@@ -841,7 +834,7 @@ mod tests {
     }
 
     fn item(state: &str) -> Value {
-        json!({"id": "i1", "title": "Build it", "state": state, "attempt": 1, "own_spend_nano": "0",
+        json!({"id": "i1", "title": "Build it", "state": state, "attempt": 1, "own_spend_nano": 0,
                "station_id": "s1", "depth": 1,
                "state_changed_at": "2026-11-28T13:00:00Z", "created_at": "2026-11-28T12:00:00Z",
                "blockers": []})

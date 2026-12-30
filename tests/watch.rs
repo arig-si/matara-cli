@@ -126,7 +126,8 @@ fn shows_the_root_push_back_and_stops() {
         match uri {
             "/rest/v1/orders/order" => ok(json!({
                 "id":"order","root_work_item_id":"root","revision_id":"rev",
-                "root_work_item":{"id":"root","state":"pushed_back","title":"Example"}
+                "root_work_item":{"id":"root","state":"pushed_back","title":"Example",
+                    "budget_nano":1_000_000_000,"spent_nano":0}
             })),
             "/rest/v1/items/root" => ok(json!({"id":"root","push_back_count":2})),
             "/rest/v1/orders/order/asks?state=open&addressed_to=me&limit=100"
@@ -165,7 +166,8 @@ fn stops_at_an_open_root_blocker_with_its_retry_command() {
         match uri {
             "/rest/v1/orders/order" => ok(json!({
                 "id":"order","root_work_item_id":"root","revision_id":"rev",
-                "root_work_item":{"id":"root","state":"in_handoff","title":"Example"}
+                "root_work_item":{"id":"root","state":"in_handoff","title":"Example",
+                    "budget_nano":1_000_000_000,"spent_nano":0}
             })),
             "/rest/v1/items/root" => ok(json!({"id":"root",
                 "blockers":[

@@ -20,7 +20,7 @@ fn shows_a_setup_failure_as_blocked() {
         match path.split_once('/').unwrap_or((path, "")) {
             (id @ ("blocked" | "normal"), "") => {
                 let mut root = json!({"id": "root", "station_id": "build", "state": "in_handoff",
-                    "title": "Prepare tools", "blockers": []});
+                    "title": "Prepare tools", "budget_nano": 1_000_000_000, "spent_nano": 0, "blockers": []});
                 if id != "normal" {
                     root["blockers"] =
                         json!([blocker("root", "gave_up", "setup failed (exit 17)")]);
@@ -32,7 +32,7 @@ fn shows_a_setup_failure_as_blocked() {
             }
             (id @ ("blocked" | "normal"), "items?limit=100") => {
                 let mut root = json!({"id": "root", "station_id": "build", "state": "in_handoff",
-                    "title": "Prepare tools", "blockers": []});
+                    "title": "Prepare tools", "own_spend_nano": 0, "blockers": []});
                 if id != "normal" {
                     root["blockers"] =
                         json!([blocker("root", "gave_up", "setup failed (exit 17)")]);
@@ -44,11 +44,11 @@ fn shows_a_setup_failure_as_blocked() {
             }
             _ if uri == "/rest/v1/orders?order=desc&limit=20" => ok(json!([
                 {"id": "blocked", "root_work_item": {"title": "Prepare tools", "state": "in_handoff",
-                    "blockers": [blocker("root", "gave_up", "")]}},
+                    "budget_nano": 1_000_000_000, "spent_nano": 0, "blockers": [blocker("root", "gave_up", "")]}},
                 {"id": "normal", "root_work_item": {"title": "Normal order", "state": "in_handoff",
-                    "blockers": []}},
+                    "budget_nano": 1_000_000_000, "spent_nano": 0, "blockers": []}},
                 {"id": "finished", "root_work_item": {"title": "Finished order", "state": "accepted",
-                    "blockers": [blocker("root", "gave_up", "")]}}
+                    "budget_nano": 1_000_000_000, "spent_nano": 0, "blockers": [blocker("root", "gave_up", "")]}}
             ])),
             _ if uri.contains("/floors?")
                 || uri.contains("/revisions?")
@@ -95,6 +95,7 @@ fn shows_a_setup_failure_as_blocked() {
         .collect();
     assert_eq!(states, ["blocked", "starting", "done"], "{list}");
     let list: Value = serde_json::from_str(&run(&["list", "-o", "json"])).unwrap();
+    assert_eq!(list["work_orders"][0]["spent_nano"], 0);
     assert_eq!(list["work_orders"][0]["state"], "blocked");
     assert_eq!(list["work_orders"][1]["state"], "in_handoff");
     assert_eq!(list["work_orders"][2]["state"], "accepted");
@@ -110,15 +111,15 @@ fn shows_image_rejection_reasons_of_each_item() {
             "/rest/v1/orders/order" => ok(json!({
                 "id": "order", "root_work_item_id": "root", "floor_id": "floor", "revision_id": "rev",
                 "root_work_item": {"id": "root", "title": "Prepare tools", "state": "in_work",
-                    "blockers": [blocker("root", "image_incompatible", REASON)]}
+                    "budget_nano": 1_000_000_000, "spent_nano": 0, "blockers": [blocker("root", "image_incompatible", REASON)]}
             })),
             "/rest/v1/orders/order/items?limit=100" => ok(json!([{
                 "id": "root", "station_id": "build", "title": "Prepare tools", "state": "in_work",
-                "blockers": [blocker("root", "image_incompatible", REASON)]
+                "own_spend_nano": 0, "blockers": [blocker("root", "image_incompatible", REASON)]
             }, {
                 "id": "child", "parent_id": "root", "station_id": "build",
                 "title": "Build with custom tools", "state": "in_work",
-                "blockers": [blocker("child", "image_incompatible", CHILD_REASON)]
+                "own_spend_nano": 0, "blockers": [blocker("child", "image_incompatible", CHILD_REASON)]
             }])),
             "/rest/v1/revisions/rev/stations?limit=100" => {
                 ok(json!([{"id": "build", "name": "build"}]))
@@ -186,9 +187,9 @@ fn shows_the_tree_and_the_latest_events() {
             })),
             "/rest/v1/orders/order/items?limit=100" => ok(json!([
                 {"id":"root","station_id":"plan","state":"in_work","title":"Example","commitment":"A plan",
-                 "blockers":[]},
+                 "own_spend_nano":0, "blockers":[]},
                 {"id":"child","parent_id":"root","station_id":"build","state":"in_work","title":"Implement it",
-                 "blockers":[blocker("child", "agent_exited", "The agent exited.")]}
+                 "own_spend_nano":2_500_000_000i64, "blockers":[blocker("child", "agent_exited", "The agent exited.")]}
             ])),
             "/rest/v1/users/owner" => {
                 ok(json!({"id":"owner","email":"owner@example.com","role":"owner"}))
@@ -229,6 +230,7 @@ fn shows_the_tree_and_the_latest_events() {
     assert_eq!(report["commitment"], "A plan");
     assert_eq!(report["items"][1]["depth"], 1);
     assert_eq!(report["items"][1]["station"], "build");
+    assert_eq!(report["items"][1]["own_spend_nano"], 2_500_000_000i64);
     assert_eq!(report["percent_spent"], 25);
     assert_eq!(report["trouble"].as_array().unwrap().len(), 1);
     let sentences: Vec<_> = report["recent"]
@@ -253,7 +255,8 @@ fn lists_a_floor_newest_first_and_follows_native_pages() {
         assert_eq!(method, "GET");
         let row = |id| {
             json!({"id":id,"floor_id":"floor",
-                "root_work_item":{"title":"Example","state":"in_work","blockers":[]}})
+                "root_work_item":{"title":"Example","state":"in_work","blockers":[],
+                    "budget_nano":1_000_000_000,"spent_nano":0}})
         };
         match uri {
             "/rest/v1/floors?limit=100" => ok(json!([{"id":"floor","name":"product"}])),
@@ -281,4 +284,44 @@ fn lists_a_floor_newest_first_and_follows_native_pages() {
     assert_eq!(out["work_orders"][0]["id"], "new");
     assert_eq!(out["work_orders"][1]["id"], "old");
     assert_eq!(out["more"], false);
+}
+
+#[test]
+fn reports_invalid_amounts_instead_of_showing_zero() {
+    let url = server(|method, uri, _| {
+        assert_eq!(method, "GET");
+        match uri {
+            "/rest/v1/orders?order=desc&limit=20" => ok(json!([{
+                "root_work_item": {"budget_nano": 1.5, "spent_nano": 0}
+            }])),
+            "/rest/v1/orders/order" => ok(json!({
+                "root_work_item_id": "root", "revision_id": "rev", "floor_id": "floor",
+                "root_work_item": {"state": "accepted", "budget_nano": 1, "spent_nano": 0}
+            })),
+            "/rest/v1/orders/order/items?limit=100" => ok(json!([{"id": "root"}])),
+            "/rest/v1/orders/bad" => ok(json!({
+                "root_work_item_id": "root", "revision_id": "rev",
+                "root_work_item": {"state": "in_review", "budget_nano": 1, "spent_nano": "0"}
+            })),
+            "/rest/v1/items/root" => ok(json!({"id": "root"})),
+            _ => ok(json!([])),
+        }
+    });
+
+    for (args, field) in [
+        (vec!["show", "order"], "own_spend_nano"),
+        (vec!["list"], "budget_nano"),
+        (vec!["list", "-o", "json"], "budget_nano"),
+        (vec!["resume", "bad"], "spent_nano"),
+        (vec!["accept", "bad", "--yes"], "spent_nano"),
+    ] {
+        let out = matara(&url, &args).output().unwrap();
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success(), "{args:?}");
+        assert!(
+            err.contains(field) && !err.contains("$0.00"),
+            "{args:?}: {err}"
+        );
+        assert!(out.stdout.is_empty(), "{args:?}");
+    }
 }
